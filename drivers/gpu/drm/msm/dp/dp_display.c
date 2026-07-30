@@ -423,6 +423,8 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 			dp->link->sink_count);
 
 	guard(mutex)(&dp->plugged_lock);
+	if (dp->plugged)
+		return 0;
 
 	if (dp->plugged)
 		return 0;
@@ -668,11 +670,16 @@ int msm_dp_display_prepare_link(struct msm_dp *msm_dp_display)
 	if (dp->link->sink_count == 0)
 		return -ENOTCONN;
 
+	if (!dp->plugged)
+		return -ENOTCONN;
+
 	rc = pm_runtime_resume_and_get(&msm_dp_display->pdev->dev);
 	if (rc) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return rc;
 	}
+
+	msm_dp_aux_enable_xfers(dp->aux, true);
 
 	if (!msm_dp_display->active_stream_mask) {
 		msm_dp_display_host_phy_init(dp);
