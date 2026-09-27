@@ -2646,6 +2646,7 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 			dwc->xhci_power_lost = 1;
 			break;
 		}
+		dwc->xhci_power_lost = 0;
 
 		/* Let controller to suspend HSPHY before PHY driver suspends */
 		if (dwc->dis_u2_susphy_quirk ||
