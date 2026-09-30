@@ -206,6 +206,8 @@
 #define CDC_TX7_TX_PATH_SEC6		(0x07A8)
 #define TX_MAX_OFFSET			(CDC_TX7_TX_PATH_SEC6)
 #define TX_4_0_MAX_OFFSET		(CDC_ADPT0_ADPT_CTRL)
+#define CDC_TXn_ADPT_CTRL(n)		(0x0800 + 0x80 * (n))
+#define TX_ADPT_MAX_OFFSET		(CDC_TXn_ADPT_CTRL(7))
 
 #define TX_MACRO_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
 			SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
@@ -531,6 +533,21 @@ static const struct reg_default tx_4_0_defaults[] = {
 	{ CDC_ADPT0_ADPT_CTRL, 0x00},
 };
 
+/*
+ * LPASS codec 2.8 and later have an adaptive (ADPT) block in every TX
+ * decimator, enabled out of reset.
+ */
+static const struct reg_default tx_adpt_defaults[] = {
+	{ CDC_TXn_ADPT_CTRL(0), 0x51},
+	{ CDC_TXn_ADPT_CTRL(1), 0x51},
+	{ CDC_TXn_ADPT_CTRL(2), 0x51},
+	{ CDC_TXn_ADPT_CTRL(3), 0x51},
+	{ CDC_TXn_ADPT_CTRL(4), 0x51},
+	{ CDC_TXn_ADPT_CTRL(5), 0x51},
+	{ CDC_TXn_ADPT_CTRL(6), 0x51},
+	{ CDC_TXn_ADPT_CTRL(7), 0x51},
+};
+
 static bool tx_is_volatile_register(struct device *dev, unsigned int reg)
 {
 	/* Update volatile list for tx/tx macros */
@@ -692,6 +709,15 @@ static bool tx_is_rw_register(struct device *dev, unsigned int reg)
 	}
 
 	return false;
+}
+
+static bool tx_adpt_is_rw_register(struct device *dev, unsigned int reg)
+{
+	if (reg >= CDC_TXn_ADPT_CTRL(0) && reg <= CDC_TXn_ADPT_CTRL(7) &&
+	    !((reg - CDC_TXn_ADPT_CTRL(0)) % 0x80))
+		return true;
+
+	return tx_is_rw_register(dev, reg);
 }
 
 static bool tx_4_0_is_rw_register(struct device *dev, unsigned int reg)
@@ -1076,6 +1102,15 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 					      CDC_TXn_PGA_MUTE_MASK, 0x1);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
+		/*
+		 * Without its board tuning the ADPT block lifts the recording's
+		 * noise floor; disable it, as downstream does when no tuning is
+		 * given.
+		 */
+		if (!tx->data->has_adpt &&
+		    lpass_macro_get_codec_version() >= LPASS_CODEC_VERSION_2_8)
+			snd_soc_component_write(component,
+						CDC_TXn_ADPT_CTRL(decimator), 0x00);
 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
 					     CDC_TXn_CLK_EN_MASK, 0x1);
 		if (!is_amic_enabled(component, tx, decimator)) {
@@ -2814,8 +2849,27 @@ static struct regmap *tx_macro_init_regmap(struct device *dev, void __iomem *bas
 	reg_config->reg_defaults = tx_defaults;
 	reg_config->num_reg_defaults = ARRAY_SIZE(tx_defaults);
 
-	if (data->ver != LPASS_VER_15_0_0)
+	if (data->ver != LPASS_VER_15_0_0) {
+		size_t count = ARRAY_SIZE(tx_defaults) + ARRAY_SIZE(tx_adpt_defaults);
+		struct reg_default *defaults __free(kfree) =
+			kmalloc_objs(*defaults, count);
+
+		if (!defaults)
+			return ERR_PTR(-ENOMEM);
+
+		memcpy(&defaults[0], tx_defaults, sizeof(tx_defaults));
+		memcpy(&defaults[ARRAY_SIZE(tx_defaults)],
+		       tx_adpt_defaults, sizeof(tx_adpt_defaults));
+		regcache_sort_defaults(defaults, count);
+
+		reg_config->max_register = TX_ADPT_MAX_OFFSET;
+		reg_config->reg_defaults = defaults;
+		reg_config->num_reg_defaults = count;
+		reg_config->writeable_reg = tx_adpt_is_rw_register;
+		reg_config->readable_reg = tx_adpt_is_rw_register;
+
 		return devm_regmap_init_mmio(dev, base, reg_config);
+	}
 
 	size_t def_count = ARRAY_SIZE(tx_defaults) + ARRAY_SIZE(tx_4_0_defaults);
 	struct reg_default *reg_defaults __free(kfree) =
