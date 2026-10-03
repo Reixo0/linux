@@ -131,6 +131,9 @@ int wcd_interrupt_callback(struct sdw_slave *slave, struct irq_domain *slave_irq
 	u32 sts1, sts2, sts3;
 	int ret, i;
 
+	if (!regmap)
+		return -ENODEV;
+
 	/* A failed read or a stuck status must not hold sdw_dev_lock forever. */
 	for (i = 0; i < WCD_IRQ_MAX_RETRIES; i++) {
 		handle_nested_irq(irq_find_mapping(slave_irq, 0));
