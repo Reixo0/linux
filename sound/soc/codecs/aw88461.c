@@ -12,7 +12,6 @@
 #include <linux/mutex.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
-#include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 #include <sound/pcm_params.h>
@@ -33,14 +32,13 @@
 #define AW88461_AMPPD		BIT(1)
 #define AW88461_HMUTE		BIT(8)
 #define AW88461_TXEN		BIT(13)
-#define AW88461_I2SEN		BIT(3)
 #define AW88461_ULS_HMUTE	BIT(15)
 #define AW88461_VOLUME		GENMASK(9, 0)
 #define AW88461_NOISE_GATE	BIT(0)
 #define AW88461_PLL_LOCK		(BIT(4) | BIT(0))
 #define AW88461_BOOST_READY	BIT(9)
 #define AW88461_SWITCHING	BIT(8)
-#define AW88461_FAULTS		(BIT(11) | BIT(3) | BIT(1))
+#define AW88461_FAULTS		(BIT(14) | BIT(11) | BIT(5) | BIT(3) | BIT(1))
 
 struct aw88461 {
 	struct aw_device aw_dev;
@@ -51,13 +49,10 @@ struct aw88461 {
 	unsigned int volume;
 	unsigned int profile_volume;
 	unsigned int profile_txen;
-	unsigned int i2sctrl1;
 	bool enabled;
 	bool running;
 	bool powered;
-	/* Register sequence of the Music profile, replayed after a reset. */
-	u8 *seq;
-	size_t seq_len;
+	bool faulted;
 };
 
 static const struct regmap_config aw88461_regmap_config = {
@@ -74,93 +69,12 @@ static void aw88461_reset(void *data)
 	gpiod_set_value_cansleep(amp->reset, 1);
 }
 
-static int aw88461_apply_seq(struct aw88461 *amp)
+static int aw88461_fault(struct aw88461 *amp, int error)
 {
-	struct regmap *map = amp->aw_dev.regmap;
-	unsigned int i, address, value;
-	int ret;
-
-	ret = regmap_write(map, AW88461_ID, AW88461_SOFT_RESET);
-	if (ret)
-		return ret;
-	usleep_range(1000, 1200);
-	for (i = 0; i < amp->seq_len; i += 4) {
-		address = get_unaligned_le16(amp->seq + i);
-		value = get_unaligned_le16(amp->seq + i + 2);
-		/* PID 2308 has no software VCALB register; ff is its sentinel. */
-		if (address == 0xff)
-			continue;
-		if (address == AW88461_SYSINTM)
-			value = 0xffff;
-		if (address == AW88461_SYSCTRL) {
-			amp->profile_txen = value & AW88461_TXEN;
-			value |= AW88461_PWDN | AW88461_AMPPD |
-				 AW88461_HMUTE | AW88461_ULS_HMUTE;
-			value &= ~AW88461_TXEN;
-		}
-		if (address == AW88461_SYSCTRL2) {
-			amp->profile_volume = value & AW88461_VOLUME;
-			value |= AW88461_VOLUME;
-		}
-		ret = regmap_write(map, address, value);
-		if (ret)
-			return ret;
-	}
-	return 0;
-}
-
-/*
- * Park the chip in a silent, powered-down state.  The driver deliberately does
- * not latch an error (and does not touch the profile loaded into the chip), so
- * that the DAPM power-up event of the next playback can retry.
- *
- * This is entered from any failed step of the stop/start sequences, so it has
- * to finish the job aw88461_stop() could not: leaving TXEN asserted would make
- * the next start() bring the chip out of power-down with the transmitter
- * already enabled instead of following PWDN -> PLL lock -> AMPPD -> TXEN, and
- * leaving the attenuated volume behind would make start() jump to full volume
- * before its fade-in begins.
- */
-static int aw88461_down(struct aw88461 *amp, int error)
-{
-	struct regmap *map = amp->aw_dev.regmap;
-
 	amp->powered = false;
-	if (regmap_update_bits(map, AW88461_SYSCTRL,
-			       AW88461_HMUTE | AW88461_ULS_HMUTE,
-			       AW88461_HMUTE | AW88461_ULS_HMUTE))
-		dev_err(amp->aw_dev.dev, "failed to mute the amplifier\n");
-	if (regmap_update_bits(map, AW88461_SYSCTRL, AW88461_TXEN, 0))
-		dev_err(amp->aw_dev.dev, "failed to disable the transmitter\n");
-	/* Write the register directly: aw88461_set_volume() is defined below. */
-	if (regmap_update_bits(map, AW88461_SYSCTRL2, AW88461_VOLUME, 1023))
-		dev_err(amp->aw_dev.dev, "failed to reset the volume\n");
-	if (regmap_update_bits(map, AW88461_SYSCTRL,
-			       AW88461_AMPPD | AW88461_PWDN,
-			       AW88461_AMPPD | AW88461_PWDN))
-		dev_err(amp->aw_dev.dev, "failed to power down the amplifier\n");
-	return error;
-}
-
-/*
- * The fault bits of SYSST are sticky in the chip, so a hardware fault needs a
- * reset; the ACF register sequence and the I2S format computed in hw_params()
- * are replayed afterwards because the reset also drops them.
- */
-static int aw88461_recover(struct aw88461 *amp, unsigned int status)
-{
-	dev_err(amp->aw_dev.dev, "amplifier fault, status %#x\n", status);
+	amp->faulted = true;
 	aw88461_reset(amp);
-	usleep_range(1000, 1200);
-	gpiod_set_value_cansleep(amp->reset, 0);
-	usleep_range(2000, 2500);
-	amp->powered = false;
-	if (aw88461_apply_seq(amp))
-		return -EIO;
-	if (amp->i2sctrl1)
-		regmap_update_bits(amp->aw_dev.regmap, AW88461_I2SCTRL1,
-				   GENMASK(9, 0), amp->i2sctrl1);
-	return aw88461_down(amp, -EIO);
+	return error;
 }
 
 static int aw88461_set_volume(struct aw88461 *amp, unsigned int attenuation)
@@ -196,23 +110,23 @@ static int aw88461_stop(struct aw88461 *amp)
 	ret = regmap_update_bits(map, AW88461_SYSCTRL,
 				 AW88461_ULS_HMUTE, AW88461_ULS_HMUTE);
 	if (ret)
-		return aw88461_down(amp, ret);
+		return aw88461_fault(amp, ret);
 	ret = aw88461_fade(amp, min(amp->profile_volume + 1023 - amp->volume, 1023U),
 			   1023, 500);
 	if (ret)
-		return aw88461_down(amp, ret);
+		return aw88461_fault(amp, ret);
 	ret = regmap_update_bits(map, AW88461_SYSCTRL, AW88461_HMUTE, AW88461_HMUTE);
 	if (ret)
-		return aw88461_down(amp, ret);
+		return aw88461_fault(amp, ret);
 	usleep_range(10000, 10500);
 	ret = regmap_update_bits(map, AW88461_SYSCTRL, AW88461_TXEN, 0);
 	if (ret)
-		return aw88461_down(amp, ret);
+		return aw88461_fault(amp, ret);
 	usleep_range(1000, 1200);
 	ret = regmap_update_bits(map, AW88461_SYSCTRL,
 				 AW88461_AMPPD | AW88461_PWDN,
 				 AW88461_AMPPD | AW88461_PWDN);
-	return ret ? aw88461_down(amp, ret) : 0;
+	return ret ? aw88461_fault(amp, ret) : 0;
 }
 
 static bool aw88461_active(struct aw88461 *amp)
@@ -226,101 +140,63 @@ static int aw88461_start(struct aw88461 *amp)
 	unsigned int status = 0, noise_gate, ready;
 	int ret;
 
+	if (amp->faulted)
+		return -EIO;
 	if (amp->powered || !aw88461_active(amp))
 		return 0;
 	ret = regmap_update_bits(map, AW88461_SYSCTRL, AW88461_PWDN, 0);
 	if (ret)
-		goto down;
+		goto stop;
 	amp->powered = true;
 	usleep_range(2000, 2200);
 	ret = regmap_read_poll_timeout(map, AW88461_SYSST, status,
 				       (status & AW88461_PLL_LOCK) == AW88461_PLL_LOCK ||
-				       (status & AW88461_FAULTS) ||
 				       !aw88461_active(amp),
 				       2000, 100000);
 	if (ret) {
 		dev_err(amp->aw_dev.dev, "PLL lock failed: %d, status %#x\n", ret, status);
-		goto down;
+		goto stop;
 	}
-	/*
-	 * aw88461_active() may have changed while the poll was running, so check
-	 * the expected status bits instead of trusting the escape condition.
-	 */
 	if (!aw88461_active(amp))
-		return aw88461_stop(amp);
-	if (status & AW88461_FAULTS)
-		return aw88461_recover(amp, status);
-	if ((status & AW88461_PLL_LOCK) != AW88461_PLL_LOCK)
 		return aw88461_stop(amp);
 	ret = regmap_update_bits(map, AW88461_SYSCTRL, AW88461_AMPPD, 0);
 	if (ret)
-		goto down;
+		goto stop;
 	usleep_range(1000, 1200);
 	ret = regmap_read(map, AW88461_NGCTRL3, &noise_gate);
 	if (ret)
-		goto down;
+		goto stop;
 	ready = AW88461_PLL_LOCK | AW88461_BOOST_READY;
 	if (!(noise_gate & AW88461_NOISE_GATE))
 		ready |= AW88461_SWITCHING;
 	ret = regmap_read_poll_timeout(map, AW88461_SYSST, status,
-				       (status & ready) == ready ||
-				       (status & AW88461_FAULTS) ||
-				       !aw88461_active(amp),
+				       (status & ready) == ready || !aw88461_active(amp),
 				       2000, 20000);
 	if (ret) {
 		dev_err(amp->aw_dev.dev, "amplifier ready failed: %d, status %#x\n", ret, status);
-		goto down;
+		goto stop;
 	}
 	if (!aw88461_active(amp))
 		return aw88461_stop(amp);
-	if (status & AW88461_FAULTS)
-		return aw88461_recover(amp, status);
-	if ((status & ready) != ready)
-		return aw88461_stop(amp);
+	if (status & AW88461_FAULTS) {
+		ret = -EIO;
+		goto stop;
+	}
 	ret = regmap_update_bits(map, AW88461_SYSCTRL, AW88461_TXEN,
 				 amp->profile_txen);
 	if (ret)
-		goto down;
+		goto stop;
 	ret = regmap_update_bits(map, AW88461_SYSCTRL,
 				 AW88461_HMUTE | AW88461_ULS_HMUTE, 0);
 	if (ret)
-		goto down;
+		goto stop;
 	ret = aw88461_fade(amp, 1023,
 			   min(amp->profile_volume + 1023 - amp->volume, 1023U), 100);
 	if (ret)
-		goto down;
+		goto stop;
 	return 0;
-down:
-	return aw88461_down(amp, ret);
-}
-
-/*
- * Pick the Music profile.  V1 ACF images are renumbered sequentially by
- * aw_dev_create_prof_name_list_v1(), so the id is useless there and the name
- * the library built for each entry has to be used instead.
- */
-static int aw88461_music_profile(struct aw_device *aw_dev, u32 hdr_version)
-{
-	struct aw_prof_info *info = &aw_dev->prof_info;
-	unsigned int i;
-
-	if (hdr_version == AW88395_CFG_HDR_VER_V1) {
-		for (i = 0; i < info->count; i++) {
-			if (info->prof_name_list[i] &&
-			    !strncasecmp(info->prof_name_list[i], "Music",
-					 PROFILE_STR_MAX))
-				return i;
-		}
-	} else {
-		for (i = 0; i < info->count; i++) {
-			if (info->prof_desc[i].id == AW88395_PROFILE_MUSIC)
-				return i;
-		}
-	}
-	/* Single-profile images carry no usable name. */
-	if (info->count == 1)
-		return 0;
-	return -ENOENT;
+stop:
+	return aw88461_fault(amp, ret);
 }
 
 static int aw88461_load_profile(struct aw88461 *amp)
@@ -328,11 +204,10 @@ static int aw88461_load_profile(struct aw88461 *amp)
 	struct aw_device *aw_dev = &amp->aw_dev;
 	const struct firmware *fw;
 	struct aw_container *cfg;
-	struct aw_cfg_hdr *hdr;
 	struct aw_sec_data_desc *regs = NULL;
 	const char *name;
 	unsigned int i, address, value;
-	int idx, ret;
+	int ret;
 
 	ret = device_property_read_string(aw_dev->dev, "firmware-name", &name);
 	if (ret)
@@ -361,17 +236,17 @@ static int aw88461_load_profile(struct aw88461 *amp)
 	ret = aw88395_dev_cfg_load(aw_dev, cfg);
 	if (ret)
 		goto release;
-	hdr = (struct aw_cfg_hdr *)cfg->data;
-	idx = aw88461_music_profile(aw_dev, hdr->hdr_version);
-	if (idx < 0) {
-		ret = idx;
-		goto release;
+	for (i = 0; i < aw_dev->prof_info.count; i++) {
+		struct aw_prof_desc *profile = &aw_dev->prof_info.prof_desc[i];
+
+		if (profile->id == AW88395_PROFILE_MUSIC) {
+			regs = &profile->sec_desc[AW88395_DATA_TYPE_REG];
+			break;
+		}
 	}
-	regs = &aw_dev->prof_info.prof_desc[idx].sec_desc[AW88395_DATA_TYPE_REG];
-	if (!regs->len || regs->len % 4) {
-		ret = -EINVAL;
+	ret = -EINVAL;
+	if (!regs || !regs->len || regs->len % 4)
 		goto release;
-	}
 	/* Validate the entire section before writing any of its registers. */
 	for (i = 0; i < regs->len; i += 4) {
 		address = get_unaligned_le16(regs->data + i);
@@ -381,18 +256,35 @@ static int aw88461_load_profile(struct aw88461 *amp)
 		if (!((address >= 3 && address <= 0x1f) ||
 		      (address >= 0x30 && address <= 0x38) ||
 		      (address >= 0x3a && address <= 0x3f) ||
-		      (address >= 0x50 && address <= 0x6d))) {
-			ret = -EINVAL;
+		      (address >= 0x50 && address <= 0x6d)))
 			goto release;
-		}
 	}
-	amp->seq = devm_kmemdup(aw_dev->dev, regs->data, regs->len, GFP_KERNEL);
-	if (!amp->seq) {
-		ret = -ENOMEM;
+	ret = regmap_write(aw_dev->regmap, AW88461_ID, AW88461_SOFT_RESET);
+	if (ret)
 		goto release;
+	usleep_range(1000, 1200);
+	for (i = 0; i < regs->len; i += 4) {
+		address = get_unaligned_le16(regs->data + i);
+		value = get_unaligned_le16(regs->data + i + 2);
+		/* PID 2308 has no software VCALB register; ff is its sentinel. */
+		if (address == 0xff)
+			continue;
+		if (address == AW88461_SYSINTM)
+			value = 0xffff;
+		if (address == AW88461_SYSCTRL) {
+			amp->profile_txen = value & AW88461_TXEN;
+			value |= AW88461_PWDN | AW88461_AMPPD |
+				 AW88461_HMUTE | AW88461_ULS_HMUTE;
+			value &= ~AW88461_TXEN;
+		}
+		if (address == AW88461_SYSCTRL2) {
+			amp->profile_volume = value & AW88461_VOLUME;
+			value |= AW88461_VOLUME;
+		}
+		ret = regmap_write(aw_dev->regmap, address, value);
+		if (ret)
+			goto release;
 	}
-	amp->seq_len = regs->len;
-	ret = aw88461_apply_seq(amp);
 release:
 	release_firmware(fw);
 	return ret;
@@ -402,7 +294,7 @@ static int aw88461_hw_params(struct snd_pcm_substream *substream,
 			     struct snd_pcm_hw_params *params, struct snd_soc_dai *dai)
 {
 	struct aw88461 *amp = snd_soc_component_get_drvdata(dai->component);
-	unsigned int frame, val, width;
+	unsigned int frame, width;
 	int ret;
 
 	if (params_rate(params) != 48000 || params_channels(params) != 2)
@@ -421,15 +313,13 @@ static int aw88461_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 	frame = params_physical_width(params) == 16 ? 0 : 2;
-	val = FIELD_PREP(GENMASK(7, 6), width) |
-	      FIELD_PREP(GENMASK(5, 4), frame) | AW88461_I2SEN;
 	guard(mutex)(&amp->lock);
+	if (amp->faulted)
+		return -EIO;
 	ret = regmap_update_bits(amp->aw_dev.regmap, AW88461_I2SCTRL1,
-				 GENMASK(9, 0), val);
-	if (ret)
-		return aw88461_down(amp, ret);
-	amp->i2sctrl1 = val;
-	return 0;
+				 GENMASK(9, 0), FIELD_PREP(GENMASK(7, 6), width) |
+				 FIELD_PREP(GENMASK(5, 4), frame) | 8);
+	return ret ? aw88461_fault(amp, ret) : 0;
 }
 
 static int aw88461_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
@@ -506,12 +396,14 @@ static int aw88461_volume_put(struct snd_kcontrol *kcontrol,
 	if (volume < 0 || volume > 1023)
 		return -EINVAL;
 	guard(mutex)(&amp->lock);
+	if (amp->faulted)
+		return -EIO;
 	if (amp->volume == volume)
 		return 0;
 	if (amp->powered) {
 		ret = aw88461_set_volume(amp, amp->profile_volume + 1023 - volume);
 		if (ret)
-			return aw88461_down(amp, ret);
+			return aw88461_fault(amp, ret);
 	}
 	amp->volume = volume;
 	return 1;
@@ -593,8 +485,6 @@ static int aw88461_probe(struct i2c_client *client)
 	amp->aw_dev.i2c = client;
 	amp->aw_dev.chip_id = AW88461_CHIP_ID;
 	amp->aw_dev.prof_info.prof_type = AW88395_DEV_NONE_TYPE_ID;
-	/* Play at the profile level until userspace sets a volume. */
-	amp->volume = 1023;
 	ret = device_property_read_u32(&client->dev, "awinic,audio-channel", &amp->aw_dev.channel);
 	if (ret && device_property_present(&client->dev, "awinic,audio-channel"))
 		return ret;
