@@ -3763,11 +3763,10 @@
 			};
 		};
 
-		camss: isp@900b000 {
+		camss: isp@9253000 {
 			compatible = "qcom,kaanapali-camss";
 
-			reg = <0x0 0x0900b000 0x0 0x1000>,
-			      <0x0 0x09253000 0x0 0x5e80>,
+			reg = <0x0 0x09253000 0x0 0x5e80>,
 			      <0x0 0x09263000 0x0 0x5e80>,
 			      <0x0 0x09273000 0x0 0x5e80>,
 			      <0x0 0x092d3000 0x0 0x3880>,
@@ -3780,15 +3779,14 @@
 			      <0x0 0x09191000 0x0 0x20000>,
 			      <0x0 0x092dc000 0x0 0x1300>,
 			      <0x0 0x092f0000 0x0 0x1300>;
-			reg-names = "top",
-				    "csid0",
+			reg-names = "csid0",
 				    "csid1",
 				    "csid2",
 				    "csid_lite0",
 				    "csid_lite1",
-				    "tpg0",
-				    "tpg1",
-				    "tpg2",
+				    "csitpg0",
+				    "csitpg1",
+				    "csitpg2",
 				    "vfe0",
 				    "vfe1",
 				    "vfe2",
@@ -3806,6 +3804,7 @@
 				 <&camcc CAM_CC_CSID_CLK>,
 				 <&camcc CAM_CC_CSID_CSIPHY_RX_CLK>,
 				 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+				 <&gcc GCC_CAMERA_SF_AXI_CLK>,
 				 <&camcc CAM_CC_TFE_0_MAIN_CLK>,
 				 <&camcc CAM_CC_TFE_0_MAIN_FAST_AHB_CLK>,
 				 <&camcc CAM_CC_TFE_1_MAIN_CLK>,
@@ -3826,8 +3825,9 @@
 				      "cpas_vfe2",
 				      "cpas_vfe_lite",
 				      "csid",
-				      "csiphy_rx",
+				      "csid_csiphy_rx",
 				      "gcc_axi_hf",
+				      "gcc_axi_sf",
 				      "vfe0",
 				      "vfe0_fast_ahb",
 				      "vfe1",
