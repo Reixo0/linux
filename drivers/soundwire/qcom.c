@@ -114,6 +114,8 @@
 #define SWRM_SSP_RATE_HZ					4000
 #define SWRM_SSP_PERIOD(rows, cols) \
 	(SWRM_INPUT_CLK_HZ / ((rows) * (cols) * SWRM_SSP_RATE_HZ) - 1)
+/* Stream synchronization point rate */
+#define SWRM_SSP_RATE						4000
 #define SWRM_MCP_BUS_CTRL					0x1044
 #define SWRM_MCP_BUS_CLK_START					BIT(1)
 #define SWRM_MCP_CFG_ADDR					0x1048
@@ -1258,6 +1260,17 @@ static int qcom_swrm_pre_bank_switch(struct sdw_bus *bus)
 				  SWRM_MCP_FRAME_CTRL_BANK_CLK_DIV_BMSK);
 		u32p_replace_bits(&val,
 				  SWRM_SSP_PERIOD(bus->params.row, bus->params.col),
+				  SWRM_MCP_FRAME_CTRL_BANK_SSP_PERIOD_BMSK);
+	} else if (ctrl->version >= SWRM_VERSION_2_0_0) {
+		/*
+		 * Frames between stream synchronization points, minus one.
+		 * PCM data ports need it to find their sample boundaries; the
+		 * downstream driver programs it the same way.
+		 */
+		u32 frame = bus->params.row * bus->params.col;
+		u32 ssp = frame ? bus->params.curr_dr_freq / (frame * SWRM_SSP_RATE) : 1;
+
+		u32p_replace_bits(&val, max(ssp, 1U) - 1,
 				  SWRM_MCP_FRAME_CTRL_BANK_SSP_PERIOD_BMSK);
 	}
 
