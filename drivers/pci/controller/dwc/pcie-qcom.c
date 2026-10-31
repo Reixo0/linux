@@ -33,6 +33,7 @@
 #include <linux/phy/phy.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/rpmsg.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/units.h>
@@ -73,8 +74,6 @@
 #define PARF_DEVICE_TYPE			0x1000
 #define PARF_BDF_TO_SID_TABLE_N			0x2000
 #define PARF_BDF_TO_SID_CFG			0x2c00
-#define PARF_INT_ALL_3_MASK			0x2d8c
-#define PARF_INT_ALL_3_CLEAR			0x2d90
 
 /*
  * Outbound blocker range registers. The blocked range has a write pair
@@ -296,16 +295,12 @@ struct qcom_pcie_ops {
   * @override_no_snoop: Override NO_SNOOP attribute in TLP to enable cache
   * snooping
   * @firmware_managed: Set if the Root Complex is firmware managed
-  * @mask_int_all_3: Mask PARF_INT_ALL_3 events, which are unmasked by default
-  * and are not handled by the driver
   */
 struct qcom_pcie_cfg {
 	const struct qcom_pcie_ops *ops;
 	bool override_no_snoop;
 	bool firmware_managed;
 	bool no_l0s;
-	bool disable_cgc;
-	bool mask_int_all_3;
 	/* the controller loses power in system suspend: take the link to L2 */
 	bool suspend_poweroff;
 };
@@ -336,6 +331,10 @@ struct qcom_pcie {
 	int global_irq;
 	bool use_pm_opp;
 	struct mutex reset_lock;
+	int drv_id;			/* PCIe DRV device id, <0 without */
+	bool drv_active;
+	int wake_irq;
+	bool wake_armed;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -387,13 +386,13 @@ static int qcom_pcie_start_link(struct dw_pcie *pci)
 static void qcom_pcie_clear_aspm_l0s(struct dw_pcie *pci)
 {
 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
-	u8 offset;
+	u16 offset;
 	u32 val;
 
 	if (!pcie->cfg->no_l0s)
 		return;
 
-	offset = dw_pcie_get_pcie_cap(pci);
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 
 	dw_pcie_dbi_ro_wr_en(pci);
 
@@ -406,7 +405,7 @@ static void qcom_pcie_clear_aspm_l0s(struct dw_pcie *pci)
 
 static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
 {
-	u8 offset = dw_pcie_get_pcie_cap(pci);
+	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	u32 val;
 
 	dw_pcie_dbi_ro_wr_en(pci);
@@ -1006,7 +1005,7 @@ err_assert_resets:
 static int qcom_pcie_post_init_2_3_3(struct qcom_pcie *pcie)
 {
 	struct dw_pcie *pci = pcie->pci;
-	u8 offset = dw_pcie_get_pcie_cap(pci);
+	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	u32 val;
 
 	/* Force PHY out of lowest power state */
@@ -1146,17 +1145,10 @@ err_disable_regulators:
 static int qcom_pcie_post_init_2_7_0(struct qcom_pcie *pcie)
 {
 	const struct qcom_pcie_cfg *pcie_cfg = pcie->cfg;
-	u32 val;
 
 	if (pcie_cfg->override_no_snoop)
 		writel(WR_NO_SNOOP_OVERRIDE_EN | RD_NO_SNOOP_OVERRIDE_EN,
 				pcie->parf + PARF_NO_SNOOP_OVERRIDE);
-
-	if (pcie_cfg->disable_cgc) {
-		val = readl(pcie->parf + PARF_SYS_CTRL);
-		val |= CORE_CLK_CGC_DIS | AUX_PWR_DET;
-		writel(val, pcie->parf + PARF_SYS_CTRL);
-	}
 
 	qcom_pcie_set_slot_cap(pcie->pci);
 
@@ -1180,9 +1172,6 @@ static int qcom_pcie_enable_aspm(struct pci_dev *pdev, void *userdata)
 static void qcom_pcie_host_post_init_2_7_0(struct qcom_pcie *pcie)
 {
 	struct dw_pcie_rp *pp = &pcie->pci->pp;
-
-	if (pcie->pci->suspended)
-		return;
 
 	pci_walk_bus(pp->bridge->bus, qcom_pcie_enable_aspm, NULL);
 }
@@ -1380,7 +1369,7 @@ static int qcom_pcie_init_2_9_0(struct qcom_pcie *pcie)
 static int qcom_pcie_post_init_2_9_0(struct qcom_pcie *pcie)
 {
 	struct dw_pcie *pci = pcie->pci;
-	u8 offset = dw_pcie_get_pcie_cap(pci);
+	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	u32 val;
 	int i;
 
@@ -1428,7 +1417,7 @@ static int qcom_pcie_post_init_2_9_0(struct qcom_pcie *pcie)
 
 static bool qcom_pcie_link_up(struct dw_pcie *pci)
 {
-	u8 offset = dw_pcie_get_pcie_cap(pci);
+	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	u16 val = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
 
 	return val & PCI_EXP_LNKSTA_DLLLA;
@@ -1529,11 +1518,6 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 			goto err_pwrctrl_power_off;
 	}
 
-	if (pcie->cfg->mask_int_all_3) {
-		writel_relaxed(0, pcie->parf + PARF_INT_ALL_3_MASK);
-		writel_relaxed(~0U, pcie->parf + PARF_INT_ALL_3_CLEAR);
-	}
-
 	qcom_pcie_clear_aspm_l0s(pcie->pci);
 	dw_pcie_remove_capability(pcie->pci, PCI_CAP_ID_MSIX);
 	dw_pcie_remove_ext_capability(pcie->pci, PCI_EXT_CAP_ID_DPC);
@@ -1609,13 +1593,11 @@ static void qcom_pcie_host_post_init(struct dw_pcie_rp *pp)
 		pcie->cfg->ops->host_post_init(pcie);
 }
 
-static int qcom_pcie_host_pme_turn_off(struct dw_pcie_rp *pp)
+static void qcom_pcie_host_pme_turn_off(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 
 	writel(ELBI_SYS_CTRL_PME_TURNOFF_MSG, pci->elbi_base + ELBI_SYS_CTRL);
-
-	return 0;
 }
 
 static const struct dw_pcie_host_ops qcom_pcie_dw_ops = {
@@ -1760,14 +1742,6 @@ static const struct qcom_pcie_cfg cfg_2_9_0 = {
 	.ops = &ops_2_9_0,
 };
 
-static const struct qcom_pcie_cfg cfg_nord = {
-	.ops = &ops_1_9_0,
-	.override_no_snoop = true,
-	.no_l0s = true,
-	.disable_cgc = true,
-	.mask_int_all_3 = true,
-};
-
 static const struct qcom_pcie_cfg cfg_sc8280xp = {
 	.ops = &ops_1_21_0,
 	.no_l0s = true,
@@ -1828,15 +1802,14 @@ static int qcom_pcie_icc_init(struct qcom_pcie *pcie)
 
 static void qcom_pcie_icc_opp_update(struct qcom_pcie *pcie)
 {
-	u8 offset;
-	u32 status, width, speed;
+	u32 offset, status, width, speed;
 	struct dw_pcie *pci = pcie->pci;
 	struct dev_pm_opp_key key = {};
 	unsigned long freq_kbps;
 	struct dev_pm_opp *opp;
 	int ret, freq_mbps;
 
-	offset = dw_pcie_get_pcie_cap(pci);
+	offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	status = readw(pci->dbi_base + offset + PCI_EXP_LNKSTA);
 
 	/* Only update constraints if link is up. */
@@ -2048,15 +2021,10 @@ static int qcom_pcie_ecam_host_init(struct pci_config_window *cfg)
 {
 	struct device *dev = cfg->parent;
 	struct dw_pcie_rp *pp;
-	struct qcom_pcie *pcie;
 	struct dw_pcie *pci;
 	int ret;
 
-	pcie = devm_kzalloc_obj(dev, *pcie);
-	if (!pcie)
-		return -ENOMEM;
-
-	pci = devm_kzalloc_obj(dev, *pci);
+	pci = devm_kzalloc(dev, sizeof(*pci), GFP_KERNEL);
 	if (!pci)
 		return -ENOMEM;
 
@@ -2064,9 +2032,6 @@ static int qcom_pcie_ecam_host_init(struct pci_config_window *cfg)
 	pp = &pci->pp;
 	pci->dbi_base = cfg->win;
 	pp->num_vectors = MSI_DEF_NUM_VECTORS;
-
-	pcie->pci = pci;
-	pcie->cfg = of_device_get_match_data(dev);
 
 	/*
 	 * dw_pcie_msi_host_init() is called directly here, bypassing
@@ -2082,9 +2047,6 @@ static int qcom_pcie_ecam_host_init(struct pci_config_window *cfg)
 	}
 
 	dw_pcie_msi_init(pp);
-
-	/* Stash pcie so qcom_pcie_shutdown() can mask the MSI IRQ(s) later */
-	platform_set_drvdata(to_platform_device(dev), pcie);
 
 	return devm_add_action_or_reset(dev, qcom_pci_free_msi, pp);
 }
@@ -2171,7 +2133,7 @@ static int qcom_pcie_parse_perst(struct qcom_pcie *pcie,
 	}
 
 skip_perst_parsing:
-	perst = devm_kzalloc_obj(dev, *perst);
+	perst = devm_kzalloc(dev, sizeof(*perst), GFP_KERNEL);
 	if (!perst)
 		return -ENOMEM;
 
@@ -2203,7 +2165,7 @@ static int qcom_pcie_parse_port(struct qcom_pcie *pcie, struct device_node *node
 	if (IS_ERR(phy))
 		return PTR_ERR(phy);
 
-	port = devm_kzalloc_obj(dev, *port);
+	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
 	if (!port)
 		return -ENOMEM;
 
@@ -2278,11 +2240,11 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
 	if (ret)
 		return ret;
 
-	port = devm_kzalloc_obj(dev, *port);
+	port = devm_kzalloc(dev, sizeof(*port), GFP_KERNEL);
 	if (!port)
 		return -ENOMEM;
 
-	perst = devm_kzalloc_obj(dev, *perst);
+	perst = devm_kzalloc(dev, sizeof(*perst), GFP_KERNEL);
 	if (!perst)
 		return -ENOMEM;
 
@@ -2298,6 +2260,17 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
 	return 0;
 }
 
+/* WAKE# during the way into suspend aborts it, like one in suspend. */
+static irqreturn_t qcom_pcie_wake_irq(int irq, void *data)
+{
+	struct qcom_pcie *pcie = data;
+
+	if (READ_ONCE(pcie->wake_armed))
+		pm_system_wakeup();
+
+	return IRQ_HANDLED;
+}
+
 static int qcom_pcie_probe(struct platform_device *pdev)
 {
 	struct qcom_pcie_perst *perst, *tmp_perst;
@@ -2307,6 +2280,7 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	struct qcom_pcie *pcie;
 	struct dw_pcie_rp *pp;
 	struct resource *res;
+	struct gpio_desc *wake;
 	struct dw_pcie *pci;
 	int ret, irq;
 
@@ -2355,13 +2329,13 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		return 0;
 	}
 
-	pcie = devm_kzalloc_obj(dev, *pcie);
+	pcie = devm_kzalloc(dev, sizeof(*pcie), GFP_KERNEL);
 	if (!pcie) {
 		ret = -ENOMEM;
 		goto err_pm_runtime_put;
 	}
 
-	pci = devm_kzalloc_obj(dev, *pci);
+	pci = devm_kzalloc(dev, sizeof(*pci), GFP_KERNEL);
 	if (!pci) {
 		ret = -ENOMEM;
 		goto err_pm_runtime_put;
@@ -2452,6 +2426,20 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pcie);
 
+	pcie->drv_id = -1;
+	if (of_property_read_bool(dev->of_node, "qcom,drv-supported"))
+		pcie->drv_id = of_get_pci_domain_nr(dev->of_node);
+
+	/* WAKE# wakes the system while the ADSP holds the link (PCIe DRV). */
+	wake = devm_gpiod_get_optional(dev, "wake", GPIOD_IN);
+	if (!IS_ERR_OR_NULL(wake)) {
+		irq = gpiod_to_irq(wake);
+		if (irq > 0 && !devm_request_irq(dev, irq, qcom_pcie_wake_irq,
+						 IRQF_TRIGGER_FALLING,
+						 "qcom_pcie_wake", pcie))
+			pcie->wake_irq = irq;
+	}
+
 	ret = dw_pcie_host_init(pp);
 	if (ret) {
 		dev_err_probe(dev, ret, "cannot initialize host\n");
@@ -2507,25 +2495,264 @@ err_pm_runtime_put:
 	return ret;
 }
 
-static void qcom_pcie_shutdown(struct platform_device *pdev)
+/*
+ * PCIe DRV: while the system sleeps, the ADSP holds the link in L1.2 and
+ * votes the clocks, power and bandwidth the link needs whenever the endpoint
+ * wakes it. The host hands the link over on the "pcie_drv" rpmsg channel and
+ * drops all of its own votes, so a Wi-Fi chip armed for wake stays connected
+ * while CX and XO collapse.
+ */
+#define QCOM_PCIE_DRV_MSG_ACK			0xa
+#define QCOM_PCIE_DRV_MSG_CMD			0xc
+#define QCOM_PCIE_DRV_CMD_ENABLE		0xc0000000
+#define QCOM_PCIE_DRV_CMD_DISABLE		0xc0000001
+#define QCOM_PCIE_DRV_CMD_ENABLE_L1SS_SLEEP	0xc0000005
+#define QCOM_PCIE_DRV_CMD_DISABLE_L1SS_SLEEP	0xc0000006
+#define QCOM_PCIE_DRV_L1SS_TIMEOUT_MS		5
+#define QCOM_PCIE_DRV_ACK_TIMEOUT_MS		250
+#define QCOM_PCIE_DRV_SEQ_RESERVED		0xffff
+
+struct qcom_pcie_drv_header {
+	__le16 major;
+	__le16 minor;
+	__le16 msg_id;
+	__le16 seq;
+	__le16 reply_seq;
+	__le16 payload_size;
+	__le32 dev_id;
+	u8 reserved[8];
+} __packed;
+
+struct qcom_pcie_drv_msg {
+	struct qcom_pcie_drv_header hdr;
+	__le32 dword[4];
+} __packed;
+
+static struct {
+	struct mutex lock;
+	struct rpmsg_device *rpdev;
+	struct completion ack;
+	u16 seq;
+	u16 reply_seq;
+	u32 status;
+} qcom_pcie_drv = {
+	.lock = __MUTEX_INITIALIZER(qcom_pcie_drv.lock),
+	.ack = COMPLETION_INITIALIZER(qcom_pcie_drv.ack),
+};
+
+static int qcom_pcie_drv_send(struct qcom_pcie *pcie, u32 cmd)
 {
-	struct qcom_pcie *pcie = platform_get_drvdata(pdev);
-	struct dw_pcie *pci = pcie->pci;
+	struct qcom_pcie_drv_msg msg = {};
+	int ret;
 
-	if (pcie->global_irq)
-		disable_irq(pcie->global_irq);
+	mutex_lock(&qcom_pcie_drv.lock);
+	if (!qcom_pcie_drv.rpdev) {
+		ret = -ENODEV;
+		goto out;
+	}
 
-	if (pci->pp.use_imsi_rx)
-		dw_pcie_mask_msi(&pci->pp);
+	reinit_completion(&qcom_pcie_drv.ack);
+	qcom_pcie_drv.reply_seq = qcom_pcie_drv.seq++;
+	if (qcom_pcie_drv.seq == QCOM_PCIE_DRV_SEQ_RESERVED)
+		qcom_pcie_drv.seq = 0;
 
-	if (!pcie->cfg->firmware_managed && !pci->suspended)
-		dw_pcie_suspend_noirq(pci, true);
+	msg.hdr.major = cpu_to_le16(1);
+	msg.hdr.minor = cpu_to_le16(0);
+	msg.hdr.msg_id = cpu_to_le16(QCOM_PCIE_DRV_MSG_CMD);
+	msg.hdr.seq = cpu_to_le16(qcom_pcie_drv.reply_seq);
+	msg.hdr.payload_size = cpu_to_le16(sizeof(msg.dword));
+	msg.hdr.dev_id = cpu_to_le32(pcie->drv_id);
+	msg.dword[0] = cpu_to_le32(cmd);
+	msg.dword[1] = cpu_to_le32(pcie->drv_id);
+	if (cmd == QCOM_PCIE_DRV_CMD_ENABLE ||
+	    cmd == QCOM_PCIE_DRV_CMD_ENABLE_L1SS_SLEEP)
+		msg.dword[2] = cpu_to_le32(QCOM_PCIE_DRV_L1SS_TIMEOUT_MS);
 
-	pm_runtime_put_sync(&pdev->dev);
-	pm_runtime_disable(&pdev->dev);
+	ret = rpmsg_send(qcom_pcie_drv.rpdev->ept, &msg, sizeof(msg));
+	if (ret)
+		goto out;
+
+	if (!wait_for_completion_timeout(&qcom_pcie_drv.ack,
+				msecs_to_jiffies(QCOM_PCIE_DRV_ACK_TIMEOUT_MS)))
+		ret = -ETIMEDOUT;
+	else if (qcom_pcie_drv.status)
+		ret = -EIO;
+out:
+	mutex_unlock(&qcom_pcie_drv.lock);
+	if (ret)
+		dev_err(pcie->pci->dev, "DRV command %#x failed: %d\n", cmd, ret);
+
+	return ret;
 }
 
-static int qcom_pcie_suspend(struct device *dev, bool force)
+static int qcom_pcie_drv_callback(struct rpmsg_device *rpdev, void *data,
+				  int len, void *priv, u32 src)
+{
+	struct qcom_pcie_drv_header *hdr = data;
+	__le32 *status = data + sizeof(*hdr);
+
+	if (len < sizeof(*hdr) + sizeof(*status) ||
+	    le16_to_cpu(hdr->msg_id) != QCOM_PCIE_DRV_MSG_ACK ||
+	    le16_to_cpu(hdr->payload_size) != sizeof(*status)) {
+		dev_warn_ratelimited(&rpdev->dev, "unexpected message\n");
+		return 0;
+	}
+
+	/* A late reply to a command that timed out is dropped. */
+	if (le16_to_cpu(hdr->reply_seq) != READ_ONCE(qcom_pcie_drv.reply_seq))
+		return 0;
+
+	qcom_pcie_drv.status = le32_to_cpu(*status);
+	complete(&qcom_pcie_drv.ack);
+
+	return 0;
+}
+
+static int qcom_pcie_drv_probe(struct rpmsg_device *rpdev)
+{
+	mutex_lock(&qcom_pcie_drv.lock);
+	qcom_pcie_drv.rpdev = rpdev;
+	mutex_unlock(&qcom_pcie_drv.lock);
+
+	return 0;
+}
+
+static void qcom_pcie_drv_remove(struct rpmsg_device *rpdev)
+{
+	mutex_lock(&qcom_pcie_drv.lock);
+	qcom_pcie_drv.rpdev = NULL;
+	mutex_unlock(&qcom_pcie_drv.lock);
+}
+
+static const struct rpmsg_device_id qcom_pcie_drv_id_table[] = {
+	{ .name = "pcie_drv" },
+	{ }
+};
+
+static struct rpmsg_driver qcom_pcie_drv_driver = {
+	.probe = qcom_pcie_drv_probe,
+	.remove = qcom_pcie_drv_remove,
+	.callback = qcom_pcie_drv_callback,
+	.id_table = qcom_pcie_drv_id_table,
+	.drv = {
+		.name = "qcom-pcie-drv",
+	},
+};
+
+static int qcom_pcie_wake_armed_one(struct pci_dev *pdev, void *data)
+{
+	bool *armed = data;
+
+	if (!pci_is_bridge(pdev) && pdev->dev.driver &&
+	    device_may_wakeup(&pdev->dev)) {
+		*armed = true;
+		return 1;
+	}
+
+	return 0;
+}
+
+/* An endpoint that must wake the system keeps its link. */
+static bool qcom_pcie_wake_armed(struct qcom_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
+	bool armed = false;
+
+	if (bridge && bridge->bus)
+		pci_walk_bus(bridge->bus, qcom_pcie_wake_armed_one, &armed);
+
+	return armed;
+}
+
+static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
+{
+	union phy_notify enter = { .pcie_state = PHY_PCIE_DRV_ENTER };
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct dw_pcie *pci = pcie->pci;
+	struct qcom_pcie_port *port;
+	int ret;
+
+	if (pcie->drv_id < 0 ||
+	    pcie->cfg->ops->get_resources != qcom_pcie_get_resources_2_7_0 ||
+	    !dw_pcie_link_up(pci) || !qcom_pcie_wake_armed(pcie))
+		return -EOPNOTSUPP;
+
+	ret = qcom_pcie_drv_send(pcie, QCOM_PCIE_DRV_CMD_ENABLE);
+	if (ret)
+		return ret;
+
+	/* The ADSP owns the link: no DBI or config access from here on. */
+	clk_bulk_disable_unprepare(res->num_clks, res->clks);
+	list_for_each_entry(port, &pcie->ports, list)
+		phy_notify_state(port->phy, enter);
+
+	icc_disable(pcie->icc_mem);
+	icc_disable(pcie->icc_cpu);
+	if (pcie->use_pm_opp)
+		dev_pm_opp_set_opp(pci->dev, NULL);
+
+	pcie->drv_active = true;
+
+	/* Without it the link only stays in L1.2 longer; not fatal. */
+	qcom_pcie_drv_send(pcie, QCOM_PCIE_DRV_CMD_ENABLE_L1SS_SLEEP);
+
+	return 0;
+}
+
+static int qcom_pcie_drv_resume(struct qcom_pcie *pcie)
+{
+	union phy_notify exit = { .pcie_state = PHY_PCIE_DRV_EXIT };
+	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
+	struct device *dev = pcie->pci->dev;
+	struct qcom_pcie_port *port;
+	int ret;
+
+	pcie->drv_active = false;
+
+	ret = qcom_pcie_drv_send(pcie, QCOM_PCIE_DRV_CMD_DISABLE_L1SS_SLEEP);
+
+	if (pcie->use_pm_opp)
+		qcom_pcie_set_max_opp(dev);
+	icc_enable(pcie->icc_cpu);
+	icc_enable(pcie->icc_mem);
+
+	list_for_each_entry(port, &pcie->ports, list)
+		phy_notify_state(port->phy, exit);
+	if (clk_bulk_prepare_enable(res->num_clks, res->clks))
+		dev_err(dev, "Failed to enable clocks after DRV\n");
+
+	/* An ADSP that lost the hand-off (restarted) has nothing to return. */
+	if (!ret)
+		ret = qcom_pcie_drv_send(pcie, QCOM_PCIE_DRV_CMD_DISABLE);
+
+	qcom_pcie_icc_opp_update(pcie);
+
+	return ret;
+}
+
+static int qcom_pcie_suspend(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie && pcie->wake_irq > 0 && qcom_pcie_wake_armed(pcie))
+		pcie->wake_armed = !enable_irq_wake(pcie->wake_irq);
+
+	return 0;
+}
+
+static int qcom_pcie_resume(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+
+	if (pcie && pcie->wake_armed) {
+		disable_irq_wake(pcie->wake_irq);
+		pcie->wake_armed = false;
+	}
+
+	return 0;
+}
+
+static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
 	int ret = 0;
@@ -2538,7 +2765,10 @@ static int qcom_pcie_suspend(struct device *dev, bool force)
 	if (!pcie)
 		return 0;
 
-	ret = dw_pcie_suspend_noirq(pcie->pci, force);
+	if (!qcom_pcie_drv_suspend(pcie))
+		return 0;
+
+	ret = dw_pcie_suspend_noirq(pcie->pci);
 	if (ret)
 		return ret;
 
@@ -2587,22 +2817,6 @@ static int qcom_pcie_suspend(struct device *dev, bool force)
 	return ret;
 }
 
-static int qcom_pcie_suspend_noirq(struct device *dev)
-{
-	return qcom_pcie_suspend(dev, false);
-}
-
-/*
- * A hibernation image is resumed after a power cycle, by a kernel that may
- * not have brought this controller up. Power the controller down even if a
- * device below it cannot go to D3cold, so that the image never holds a
- * controller that is running. Thaw and restore bring it up again.
- */
-static int qcom_pcie_freeze_noirq(struct device *dev)
-{
-	return qcom_pcie_suspend(dev, true);
-}
-
 static int qcom_pcie_resume_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2615,6 +2829,9 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
 		return 0;
+
+	if (pcie->drv_active)
+		return qcom_pcie_drv_resume(pcie);
 
 	if (pcie->pci->suspended) {
 		if (pcie->use_pm_opp) {
@@ -2677,7 +2894,6 @@ disable_icc_cpu:
 static const struct of_device_id qcom_pcie_match[] = {
 	{ .compatible = "qcom,hawi-pcie", .data = &cfg_1_9_0 },
 	{ .compatible = "qcom,kaanapali-pcie", .data = &cfg_kaanapali },
-	{ .compatible = "qcom,nord-pcie", .data = &cfg_nord },
 	{ .compatible = "qcom,pcie-apq8064", .data = &cfg_2_1_0 },
 	{ .compatible = "qcom,pcie-apq8084", .data = &cfg_1_0_0 },
 	{ .compatible = "qcom,pcie-ipq4019", .data = &cfg_2_4_0 },
@@ -2721,12 +2937,8 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
-	.suspend_noirq = pm_sleep_ptr(qcom_pcie_suspend_noirq),
-	.resume_noirq = pm_sleep_ptr(qcom_pcie_resume_noirq),
-	.freeze_noirq = pm_sleep_ptr(qcom_pcie_freeze_noirq),
-	.thaw_noirq = pm_sleep_ptr(qcom_pcie_resume_noirq),
-	.poweroff_noirq = pm_sleep_ptr(qcom_pcie_suspend_noirq),
-	.restore_noirq = pm_sleep_ptr(qcom_pcie_resume_noirq),
+	SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend, qcom_pcie_resume)
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };
 
 static struct platform_driver qcom_pcie_driver = {
@@ -2738,6 +2950,15 @@ static struct platform_driver qcom_pcie_driver = {
 		.pm = &qcom_pcie_pm_ops,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
-	.shutdown = qcom_pcie_shutdown,
 };
-builtin_platform_driver(qcom_pcie_driver);
+static int __init qcom_pcie_driver_init(void)
+{
+	int ret;
+
+	ret = register_rpmsg_driver(&qcom_pcie_drv_driver);
+	if (ret)
+		return ret;
+
+	return platform_driver_register(&qcom_pcie_driver);
+}
+device_initcall(qcom_pcie_driver_init);
