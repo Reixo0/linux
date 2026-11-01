@@ -170,6 +170,8 @@ static int pmic_glink_altmode_request(struct pmic_glink_altmode *altmode, u32 cm
 	req.cmd = cpu_to_le32(cmd);
 	req.arg = cpu_to_le32(arg);
 
+	/* A late ack of an earlier request that timed out is not this one's. */
+	reinit_completion(&altmode->pan_ack);
 	ret = pmic_glink_send(altmode->client, &req, sizeof(req));
 	if (ret) {
 		dev_err(altmode->dev, "failed to send altmode request: %#x (%d)\n", cmd, ret);
@@ -604,6 +606,7 @@ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
 {
 	struct pmic_glink_altmode *altmode = work_to_altmode(work);
 	u32 val = 0;
+	int tries;
 	int ret;
 
 	/* Set OS to installer for now to restrict USB4/TBT negotiation */
@@ -612,7 +615,16 @@ static void pmic_glink_altmode_enable_worker(struct work_struct *work)
 		      FIELD_PREP(PAN_EN_OS_TYPE, PAN_EN_OS_INSTALLER);
 	}
 
-	ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, val);
+	/*
+	 * Xiaomi's SoCCP firmware holds a request that reaches it just after
+	 * its channel opens until another message arrives; asking again gets
+	 * both answered.
+	 */
+	for (tries = 3; tries; tries--) {
+		ret = pmic_glink_altmode_request(altmode, ALTMODE_PAN_EN, val);
+		if (ret != -ETIMEDOUT)
+			break;
+	}
 	if (ret)
 		dev_err(altmode->dev, "failed to request altmode notifications: %d\n", ret);
 }
