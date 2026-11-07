@@ -15,6 +15,19 @@ config LEDS_ASUS_AURA_SCSI
 	  To compile this driver as a module, choose M here: the module
 	  will be called leds-asus-aura-scsi.
 
+config LEDS_AW22127
+	tristate "LED support for the Awinic AW22127"
+	depends on I2C
+	depends on OF
+	select REGMAP_I2C
+	help
+	  This option enables support for the RGB LEDs driven by an Awinic
+	  AW22127 through the program in its flash, such as the logo and
+	  game mode lights of the Nubia RedMagic 11 Pro.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called leds-aw22127.
+
 config LEDS_GROUP_MULTICOLOR
 	tristate "LEDs group multi-color support"
 	depends on OF
