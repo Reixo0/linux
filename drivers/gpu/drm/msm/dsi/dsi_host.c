@@ -186,6 +186,11 @@ struct msm_dsi_host {
 
 	bool registered;
 	bool power_on;
+	/*
+	 * Until the first power-on the panel may still show the bootloader's
+	 * splash: a PHY or controller reset under it turned it white.
+	 */
+	bool splash;
 	bool enabled;
 	int irq;
 };
@@ -2172,6 +2177,7 @@ int msm_dsi_host_register(struct mipi_dsi_host *host)
 		ret = mipi_dsi_host_register(host);
 		if (ret)
 			return ret;
+		msm_host->splash = true;
 
 		msm_host->registered = true;
 	}
@@ -2416,6 +2422,8 @@ void msm_dsi_host_reset_phy(struct mipi_dsi_host *host)
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	DBG("");
+	if (msm_host->splash)
+		return;
 	dsi_write(msm_host, REG_DSI_PHY_RESET, DSI_PHY_RESET_RESET);
 	/* Make sure fully reset */
 	wmb();
@@ -2558,7 +2566,12 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	}
 
 	dsi_timing_setup(msm_host, is_bonded_dsi);
-	dsi_sw_reset(msm_host);
+	if (msm_host->splash) {
+		msm_host->splash = false;
+		dsi_write(msm_host, REG_DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
+	} else {
+		dsi_sw_reset(msm_host);
+	}
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
 
 	msm_host->power_on = true;
