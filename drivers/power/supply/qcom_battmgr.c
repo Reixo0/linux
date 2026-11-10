@@ -712,6 +712,9 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 		val->intval = battmgr->status.percent;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
+		/* The firmware answers near absolute zero until it has measured */
+		if (battmgr->status.temperature < -2000)
+			return -ENODATA;
 		val->intval = battmgr->status.temperature;
 		break;
 	case POWER_SUPPLY_PROP_INTERNAL_RESISTANCE:
