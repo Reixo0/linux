@@ -288,6 +288,14 @@ static int alarmtimer_suspend(struct device *dev)
 	if (!rtc)
 		return 0;
 
+	/*
+	 * Wakeup disabled through sysfs: alarm timers neither arm the RTC
+	 * nor abort the suspend. They fire once the system is woken by
+	 * something else.
+	 */
+	if (!device_may_wakeup(dev))
+		return 0;
+
 	delta = alarmtimer_get_next_delta(&expires, &type);
 	if (delta == KTIME_MAX)
 		return 0;
@@ -346,7 +354,7 @@ static int alarmtimer_pm_notify(struct notifier_block *nb,
 		alarm_bases[i].freezer_expires = KTIME_MAX;
 
 	dev = READ_ONCE(wakeup_ctl.alarm_dev);
-	if (!dev)
+	if (!dev || !device_may_wakeup(dev))
 		return NOTIFY_DONE;
 
 	if (alarmtimer_keep_awake(dev, alarmtimer_get_next_delta(NULL, NULL)))
