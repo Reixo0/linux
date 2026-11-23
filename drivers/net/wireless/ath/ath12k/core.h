@@ -951,6 +951,9 @@ struct ath12k_base {
 	bool power_save_blocked;
 	/* The host holds the link through suspend (Qualcomm PCIe DRV). */
 	bool suspend_keeps_link;
+	/* MSI data the firmware raises to wake the host from WoW (QMI wake_msi) */
+	bool wake_msi_valid;
+	u32 wake_msi;
 	struct platform_device *pdev;
 	struct device *dev;
 	struct ath12k_qmi qmi;
