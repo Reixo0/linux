@@ -199,6 +199,9 @@ enum ath12k_msi_supported_hw {
 	 * support platform MSI.
 	 */
 	ATH12K_MSI_CONFIG_IPCI,
+
+	/* PCI with a vector of its own for the WoW wake, as the vendor host */
+	ATH12K_MSI_CONFIG_PCI_WAKE,
 };
 
 struct ath12k_smbios_bdf {
@@ -986,6 +989,9 @@ struct ath12k_base {
 	bool power_save_blocked;
 	/* The host holds the link through suspend (Qualcomm PCIe DRV). */
 	bool suspend_keeps_link;
+	/* MSI data the firmware raises to wake the host from WoW (QMI wake_msi) */
+	bool wake_msi_valid;
+	u32 wake_msi;
 	struct platform_device *pdev;
 	struct device *dev;
 	struct ath12k_qmi qmi;
