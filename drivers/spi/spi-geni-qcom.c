@@ -1093,11 +1093,15 @@ static int spi_geni_panic_notifier(struct notifier_block *nb,
 	if (!pm_runtime_active(mas->dev))
 		return NOTIFY_OK;
 
-	if (mas->cur_xfer_mode == GENI_GPI_DMA) {
-		dmaengine_terminate_async(mas->tx);
-		dmaengine_terminate_async(mas->rx);
+	/*
+	 * Leave GPI DMA alone: gpi_terminate_all() sends GPI commands and
+	 * waits for their completion, which sleeps. A panic notifier must
+	 * not sleep; from the idle thread (a watchdog bark) it printed
+	 * "scheduling from the idle thread" over and over, overwrote the
+	 * crash log and never let the panic reach its reboot.
+	 */
+	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		return NOTIFY_OK;
-	}
 
 	if (!(readl_relaxed(se->base + SE_GENI_STATUS) & M_GENI_CMD_ACTIVE))
 		return NOTIFY_OK;
