@@ -2539,6 +2539,42 @@
 		cooling-device = <&micropump 3 3>;			\
 	};
 
+/*
+ * The charger runs on SOCCP: its messages (a charger plugged in, the battery
+ * state) must wake the phone, as on Android, or a plug is only seen at the
+ * next wakeup.
+ */
+&remoteproc_soccp {
+	glink-edge {
+		wakeup-source;
+	};
+};
+
+/*
+ * The audio DSP holds back what it has for the host (sensor events) while
+ * the host sleeps, unless the host sleep-state handshake is there.
+ */
+&{/smp2p-adsp} {
+	sleepstate_smp2p_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	sleepstate_smp2p_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};
+
+/ {
+	smp2p-sleepstate {
+		compatible = "qcom,smp2p-sleepstate";
+		qcom,smem-states = <&sleepstate_smp2p_out 0>;
+		interrupts-extended = <&sleepstate_smp2p_in 0 IRQ_TYPE_EDGE_RISING>;
+	};
+};
+
 &{/thermal-zones/cpu-1-0-0-thermal} {
 	cooling-maps {
 		FAN_MAPS(cpu_1_0_0)
