@@ -581,6 +581,9 @@ static int qcom_adc5_gen4_scale_hw_calib_therm(
 	resistance *= R_PU_100K;
 	resistance = div64_s64(resistance, RATIO_MAX_ADC5_GEN4 - adc_code);
 
+	/* Saturate before narrowing to the table lookup's signed input. */
+	resistance = min_t(s64, resistance, INT_MAX);
+
 	ret = qcom_vadc_map_voltage_temp(adcmap7_100k, ARRAY_SIZE(adcmap7_100k),
 					 resistance, &result);
 	if (ret)
