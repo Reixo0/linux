@@ -1996,6 +1996,11 @@
 	};
 };
 
+&pmh0101_temp_alarm {
+	io-channels = <&pmk8850_adc 0x103>;
+	io-channel-names = "thermal";
+};
+
 &pmh0101_pwm {
 	status = "okay";
 };
@@ -2009,6 +2014,39 @@
 		output-low;
 		bias-disable;
 		power-source = <1>;
+	};
+};
+
+&pmk8850_adc {
+	status = "okay";
+
+	channel@44 {
+		reg = <0x44>;
+		label = "pmk8850_xo_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,adc-tm;
+	};
+
+	channel@103 {
+		reg = <0x103>;
+		label = "pmh0101_die_temp";
+	};
+
+	channel@144 {
+		reg = <0x144>;
+		label = "pmh0101_skin_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,adc-tm;
+	};
+
+	channel@145 {
+		reg = <0x145>;
+		label = "pmh0101_cam_flash_therm";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		qcom,adc-tm;
 	};
 };
 
@@ -2622,6 +2660,44 @@
 		compatible = "qcom,smp2p-sleepstate";
 		qcom,smem-states = <&sleepstate_smp2p_out 0>;
 		interrupts-extended = <&sleepstate_smp2p_in 0 IRQ_TYPE_EDGE_RISING>;
+	};
+};
+
+&{/thermal-zones} {
+	cam-flash-thermal {
+		thermal-sensors = <&pmk8850_adc 0x145>;
+
+		trips {
+			critical-trip {
+				temperature = <125000>;
+				hysteresis = <0>;
+				type = "critical";
+			};
+		};
+	};
+
+	skin-msm-thermal {
+		thermal-sensors = <&pmk8850_adc 0x144>;
+
+		trips {
+			critical-trip {
+				temperature = <95000>;
+				hysteresis = <0>;
+				type = "critical";
+			};
+		};
+	};
+
+	xo-thermal {
+		thermal-sensors = <&pmk8850_adc 0x44>;
+
+		trips {
+			critical-trip {
+				temperature = <95000>;
+				hysteresis = <0>;
+				type = "critical";
+			};
+		};
 	};
 };
 
