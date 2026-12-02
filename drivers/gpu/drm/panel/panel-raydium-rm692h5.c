@@ -73,6 +73,19 @@ static uint idle_exit_ms = 50;
 module_param(idle_exit_ms, uint, 0644);
 MODULE_PARM_DESC(idle_exit_ms, "Wait after leaving idle mode before new pixels");
 
+/*
+ * How a wake leaves idle mode. DCS exit idle mode alone leaves the panel
+ * dimmer and slower than before, with a tear line where it scans out: stock
+ * follows its nolp command with a timing switch, which sends the refresh
+ * rate again. 0: exit idle mode only. 1: exit idle mode, then send the
+ * refresh rate again. 2: power the panel down and initialize it again, as a
+ * wake without the always-on picture does (about 0.25 s longer).
+ */
+enum { RM692H5_IDLE_EXIT_PLAIN, RM692H5_IDLE_EXIT_RATE, RM692H5_IDLE_EXIT_COLD };
+static uint idle_exit = RM692H5_IDLE_EXIT_COLD;
+module_param(idle_exit, uint, 0644);
+MODULE_PARM_DESC(idle_exit, "Leaving idle mode on a wake: 0 exit only, 1 also resend the rate, 2 reinitialize (default)");
+
 struct rm692h5_rate;
 
 /* Power-on order and delays as in the downstream panel power sequence */
@@ -102,6 +115,10 @@ static inline struct rm692h5 *to_rm692h5(struct drm_panel *panel)
 {
 	return container_of(panel, struct rm692h5, panel);
 }
+
+struct rm692h5_rate;
+static void rm692h5_send_rate(struct mipi_dsi_multi_context *dsi_ctx,
+			      const struct rm692h5_rate *rate);
 
 /*
  * The level right after the switch, with no wait between: idle mode at the
@@ -152,6 +169,8 @@ static int rm692h5_set_ambient(const char *val, const struct kernel_param *kp)
 
 	dsi_ctx = (struct mipi_dsi_multi_context){ .dsi = ctx->dsi };
 	rm692h5_idle_off(&dsi_ctx, ctx->panel.backlight);
+	if (READ_ONCE(idle_exit) != RM692H5_IDLE_EXIT_PLAIN)
+		rm692h5_send_rate(&dsi_ctx, ctx->rate);
 	if (dsi_ctx.accum_err)
 		return dsi_ctx.accum_err;
 	ctx->idle = false;
@@ -679,11 +698,25 @@ static int rm692h5_enable(struct drm_panel *panel)
 	 */
 	if (retained) {
 		bool leave = ctx->idle && !READ_ONCE(ambient);
+		uint how = READ_ONCE(idle_exit);
 
 		ctx->retained = false;
+		if (leave && how == RM692H5_IDLE_EXIT_COLD) {
+			/* A wake without the always-on picture, from off. */
+			gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+			rm692h5_power_off(ctx);
+			ret = rm692h5_cold(ctx, ctx->rate);
+			ctx->enabled = !ret;
+			dev_info(&ctx->dsi->dev, "wake from idle mode, reinitialized, took %lld us result=%d\n",
+				 ktime_us_delta(ktime_get(), ctx->wake), ret);
+			return ret;
+		}
 		/* While ambient stays set the host only woke to draw. */
-		if (leave)
+		if (leave) {
 			rm692h5_idle_off(&dsi_ctx, ctx->panel.backlight);
+			if (how == RM692H5_IDLE_EXIT_RATE)
+				rm692h5_send_rate(&dsi_ctx, ctx->rate);
+		}
 		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 		mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 		ret = dsi_ctx.accum_err;
