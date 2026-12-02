@@ -661,7 +661,7 @@ endpoint_free:
  * Stock order: reset held 3 ms, DOVDD, AVDD 3 ms later, reset release
  * 10 ms later, MCLK 10 ms later, 5 ms to settle
  */
-static int ov02f10_power_on(struct device *dev)
+static int ov02f10_power_up_locked(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ov02f10 *ov02f10 = to_ov02f10(sd);
@@ -702,7 +702,7 @@ disable_dovdd:
 }
 
 /* Stock order: MCLK, reset, DOVDD, AVDD, 1 ms apart */
-static int ov02f10_power_off(struct device *dev)
+static int ov02f10_power_down_locked(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ov02f10 *ov02f10 = to_ov02f10(sd);
@@ -716,6 +716,37 @@ static int ov02f10_power_off(struct device *dev)
 	regulator_disable(ov02f10->supplies[OV02F10_SUPPLY_AVDD].consumer);
 
 	return 0;
+}
+
+/*
+ * The front camera (OV16A1Q) shares this CCI bus. A transfer to another
+ * device on the bus while a sensor's rails, reset or clock change times out
+ * in the CCI (the front camera's probe failed this way at boot, when it and
+ * the auxiliary camera probed at once), so the bus carries no transfer while
+ * this sensor powers up or down.
+ */
+static int ov02f10_power_on(struct device *dev)
+{
+	struct i2c_adapter *adap = to_i2c_client(dev)->adapter;
+	int ret;
+
+	i2c_lock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+	ret = ov02f10_power_up_locked(dev);
+	i2c_unlock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+
+	return ret;
+}
+
+static int ov02f10_power_off(struct device *dev)
+{
+	struct i2c_adapter *adap = to_i2c_client(dev)->adapter;
+	int ret;
+
+	i2c_lock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+	ret = ov02f10_power_down_locked(dev);
+	i2c_unlock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+
+	return ret;
 }
 
 static int ov02f10_probe(struct i2c_client *client)

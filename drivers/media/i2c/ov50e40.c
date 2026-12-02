@@ -1695,7 +1695,7 @@ endpoint_free:
 }
 
 /* Stock order: rails, MCLK 1 ms later, reset release 5 ms after it, 10 ms */
-static int ov50e40_power_on(struct device *dev)
+static int ov50e40_power_up_locked(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ov50e40 *ov50e40 = to_ov50e40(sd);
@@ -1724,7 +1724,7 @@ disable_regulators:
 }
 
 /* Stock order: MCLK, 2 ms, reset, rails */
-static int ov50e40_power_off(struct device *dev)
+static int ov50e40_power_down_locked(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct ov50e40 *ov50e40 = to_ov50e40(sd);
@@ -1737,6 +1737,37 @@ static int ov50e40_power_off(struct device *dev)
 	usleep_range(1000, 1500);
 
 	return 0;
+}
+
+/*
+ * The focus and OIS controller (DW9785) shares this CCI bus. A transfer to
+ * another device on the bus while a sensor's rails, reset or clock change
+ * times out in the CCI (the front camera's probe failed this way at boot,
+ * when it and the auxiliary camera probed at once), so the bus carries no
+ * transfer while this sensor powers up or down.
+ */
+static int ov50e40_power_on(struct device *dev)
+{
+	struct i2c_adapter *adap = to_i2c_client(dev)->adapter;
+	int ret;
+
+	i2c_lock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+	ret = ov50e40_power_up_locked(dev);
+	i2c_unlock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+
+	return ret;
+}
+
+static int ov50e40_power_off(struct device *dev)
+{
+	struct i2c_adapter *adap = to_i2c_client(dev)->adapter;
+	int ret;
+
+	i2c_lock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+	ret = ov50e40_power_down_locked(dev);
+	i2c_unlock_bus(adap, I2C_LOCK_ROOT_ADAPTER);
+
+	return ret;
 }
 
 static int ov50e40_probe(struct i2c_client *client)
