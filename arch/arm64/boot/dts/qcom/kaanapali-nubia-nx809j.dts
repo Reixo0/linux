@@ -1765,6 +1765,17 @@
 		/* Stock aw8693x_bst_vol_default 0x0f */
 		awinic,boost-microvolt = <8500000>;
 
+		/* Stock f0_pre 0x6a4: the LRA resonates at 170.0 Hz */
+		awinic,f0-decihertz = <1700>;
+		/*
+		 * This unit's f0 calibration, as the stock driver writes it
+		 * before every play (trim_lra 0x11: 17 steps of 0.24 % faster,
+		 * the LRA resonating near 177 Hz).
+		 */
+		awinic,trim-lra = <0x11>;
+		/* The stock clicks (vendor firmware haptic_ram.bin) */
+		firmware-name = "qcom/kaanapali/nubia/nx809j/haptic_ram.bin";
+
 		pinctrl-0 = <&vib_int_default>, <&vib_rst_default>;
 		pinctrl-names = "default";
 	};
