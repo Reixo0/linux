@@ -49,6 +49,8 @@ struct awp1921 {
 	struct delayed_work check_work;
 	struct mutex lock;
 	unsigned int amp;	/* 0 = off */
+	unsigned int thermal_amp;	/* what the thermal zone asks for */
+	bool disabled;		/* pwm1_enable = 0: off, thermal ignored */
 	bool running;
 };
 
@@ -150,11 +152,19 @@ static int awp1921_read(struct device *dev, enum hwmon_sensor_types type,
 {
 	struct awp1921 *awp = dev_get_drvdata(dev);
 
-	if (type != hwmon_pwm || attr != hwmon_pwm_input)
+	if (type != hwmon_pwm)
 		return -EOPNOTSUPP;
 
-	*val = DIV_ROUND_CLOSEST(awp->amp * 255, AWP1921_AMP_MAX);
-	return 0;
+	switch (attr) {
+	case hwmon_pwm_input:
+		*val = DIV_ROUND_CLOSEST(awp->amp * 255, AWP1921_AMP_MAX);
+		return 0;
+	case hwmon_pwm_enable:
+		*val = awp->disabled ? 0 : 1;
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 static int awp1921_write(struct device *dev, enum hwmon_sensor_types type,
@@ -163,23 +173,43 @@ static int awp1921_write(struct device *dev, enum hwmon_sensor_types type,
 	struct awp1921 *awp = dev_get_drvdata(dev);
 	int ret;
 
-	if (type != hwmon_pwm || attr != hwmon_pwm_input)
+	if (type != hwmon_pwm)
 		return -EOPNOTSUPP;
-	if (val < 0 || val > 255)
-		return -EINVAL;
 
-	mutex_lock(&awp->lock);
-	ret = awp1921_set_amp(awp, DIV_ROUND_CLOSEST(val * AWP1921_AMP_MAX, 255));
-	mutex_unlock(&awp->lock);
-
-	return ret;
+	switch (attr) {
+	case hwmon_pwm_input:
+		if (val < 0 || val > 255)
+			return -EINVAL;
+		mutex_lock(&awp->lock);
+		ret = awp->disabled ? -EPERM :
+		      awp1921_set_amp(awp,
+				      DIV_ROUND_CLOSEST(val * AWP1921_AMP_MAX,
+							255));
+		mutex_unlock(&awp->lock);
+		return ret;
+	case hwmon_pwm_enable:
+		/*
+		 * 0: the pump stays off whatever the thermal zone asks (as
+		 * pwm-fan's mode 0); 1: back to the thermal zone's level.
+		 */
+		if (val != 0 && val != 1)
+			return -EINVAL;
+		mutex_lock(&awp->lock);
+		awp->disabled = !val;
+		ret = awp1921_set_amp(awp, val ? awp->thermal_amp : 0);
+		mutex_unlock(&awp->lock);
+		return ret;
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 static umode_t awp1921_is_visible(const void *data,
 				  enum hwmon_sensor_types type,
 				  u32 attr, int channel)
 {
-	if (type == hwmon_pwm && attr == hwmon_pwm_input)
+	if (type == hwmon_pwm &&
+	    (attr == hwmon_pwm_input || attr == hwmon_pwm_enable))
 		return 0644;
 
 	return 0;
@@ -192,7 +222,7 @@ static const struct hwmon_ops awp1921_hwmon_ops = {
 };
 
 static const struct hwmon_channel_info * const awp1921_info[] = {
-	HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT),
+	HWMON_CHANNEL_INFO(pwm, HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	NULL
 };
 
@@ -232,7 +262,8 @@ static int awp1921_set_cur_state(struct thermal_cooling_device *cdev,
 		return -EINVAL;
 
 	mutex_lock(&awp->lock);
-	ret = awp1921_set_amp(awp, awp1921_levels[state]);
+	awp->thermal_amp = awp1921_levels[state];
+	ret = awp->disabled ? 0 : awp1921_set_amp(awp, awp->thermal_amp);
 	mutex_unlock(&awp->lock);
 
 	return ret;
