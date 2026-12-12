@@ -9,6 +9,7 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
@@ -50,6 +51,12 @@
 #define MAX_SW_DRV_PWR_STATES		3
 #define MAX_HW_DRV_PWR_STATES		5
 #define HW_DRV_SWITCH_TIMEOUT_US	10000
+/*
+ * After a sleep the PCIe channel switch sometimes misses the 10 ms above
+ * (Android's is served in ~0.7 ms). Wait this much longer, and say so,
+ * before failing the resume over it.
+ */
+#define HW_DRV_SWITCH_LATE_US		100000
 /* Time out for ACTIVE Only PWR STATE completion IRQ */
 #define CRM_TIMEOUT_MS			msecs_to_jiffies(10000)
 
@@ -870,9 +877,19 @@ int crm_write_hw_pwr_states(const struct device *dev, u32 drv_id)
 	writel(BIT(ch), sw);
 	ret = readl_poll_timeout_atomic(status, val, val & BIT(ch), 100,
 					HW_DRV_SWITCH_TIMEOUT_US);
-	if (ret)
-		dev_err(dev, "HW DRV %u: ch %u switch timed out (status %#x, switch %#x)\n",
-			drv_id, ch, val, readl(sw));
+	if (ret) {
+		ktime_t late = ktime_get();
+
+		ret = readl_poll_timeout_atomic(status, val, val & BIT(ch), 100,
+						HW_DRV_SWITCH_LATE_US);
+		if (ret)
+			dev_err(dev, "HW DRV %u: ch %u switch timed out (status %#x, switch %#x)\n",
+				drv_id, ch, val, readl(sw));
+		else
+			dev_warn(dev, "HW DRV %u: ch %u switch served late, %lld us after the %u us timeout\n",
+				 drv_id, ch, ktime_us_delta(ktime_get(), late),
+				 HW_DRV_SWITCH_TIMEOUT_US);
+	}
 
 	spin_unlock_irqrestore(&hw->lock, flags);
 
