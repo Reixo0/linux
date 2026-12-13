@@ -8,6 +8,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/remoteproc.h>
+#include <linux/suspend.h>
 #include <linux/firmware.h>
 #include <linux/of.h>
 #include <linux/of_graph.h>
@@ -29,6 +30,11 @@ unsigned int ath12k_debug_mask;
 module_param_named(debug_mask, ath12k_debug_mask, uint, 0644);
 MODULE_PARM_DESC(debug_mask, "Debugging mask");
 EXPORT_SYMBOL(ath12k_debug_mask);
+
+static bool ath12k_defer_fw_resume = true;
+module_param_named(defer_fw_resume, ath12k_defer_fw_resume, bool, 0644);
+MODULE_PARM_DESC(defer_fw_resume,
+		 "After a system suspend with Wi-Fi closed, boot the firmware on the next open, not during resume");
 
 bool ath12k_ftm_mode;
 module_param_named(ftm_mode, ath12k_ftm_mode, bool, 0444);
@@ -153,6 +159,61 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
 	return 1;
 }
 
+static int ath12k_core_pm_notify(struct notifier_block *nb,
+				 unsigned long event, void *unused)
+{
+	struct ath12k_base *ab = container_of(nb, struct ath12k_base, pm_nb);
+	struct ath12k *ar;
+	struct wiphy *wiphy;
+	int ret;
+
+	if (event != PM_SUSPEND_PREPARE || !ath12k_defer_fw_resume)
+		return NOTIFY_DONE;
+
+	if (READ_ONCE(ab->fw_deferred) || !ab->hw_params->supports_suspend)
+		return NOTIFY_DONE;
+
+	ar = ab->pdevs[0].ar;
+	if (!ar || !ar->ah || !ath12k_ar_to_hw(ar))
+		return NOTIFY_DONE;
+
+	wiphy = ath12k_ar_to_hw(ar)->wiphy;
+	wiphy_lock(wiphy);
+
+	if (READ_ONCE(ab->fw_deferred) ||
+	    ath12k_core_continue_suspend_resume(ab) <= 0 ||
+	    test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) ||
+	    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags) ||
+	    test_bit(ATH12K_FLAG_UNRESPONSIVE, &ab->dev_flags)) {
+		wiphy_unlock(wiphy);
+		return NOTIFY_DONE;
+	}
+
+	ret = ath12k_mac_wait_tx_complete(ar);
+	if (ret) {
+		wiphy_unlock(wiphy);
+		ath12k_warn(ab, "defer_fw_resume: tx wait failed: %d\n", ret);
+		return NOTIFY_DONE;
+	}
+
+	/*
+	 * Power down here in normal process context (before dpm_prepare and
+	 * task freezing) so MHI can safely tear down client devices (QRTR)
+	 * without deadlocking in suspend_late. Set fw_deferred first so
+	 * concurrent WMI callers return -ESHUTDOWN instead of racing.
+	 */
+	WRITE_ONCE(ab->fw_deferred, true);
+	ath12k_acpi_stop(ab);
+	ath12k_hif_irq_disable(ab);
+	ath12k_hif_ce_irq_disable(ab);
+	ath12k_hif_power_down(ab, false);
+
+	wiphy_unlock(wiphy);
+	ath12k_dbg(ab, ATH12K_DBG_BOOT, "firmware powered down before suspend\n");
+
+	return NOTIFY_DONE;
+}
+
 int ath12k_core_suspend(struct ath12k_base *ab)
 {
 	struct ath12k *ar;
@@ -161,6 +222,9 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	if (READ_ONCE(ab->fw_deferred))
+		return 0;
 
 	for (i = 0; i < ab->num_radios; i++) {
 		ar = ab->pdevs[i].ar;
@@ -204,6 +268,10 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 	if (ret <= 0)
 		return ret;
 
+	/* Still down since PM_SUSPEND_PREPARE: Wi-Fi was not opened since */
+	if (READ_ONCE(ab->fw_deferred))
+		return 0;
+
 	ath12k_acpi_stop(ab);
 
 	ath12k_hif_irq_disable(ab);
@@ -231,6 +299,10 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 	if (ret <= 0)
 		return ret;
 
+	/* Powered down in full at the suspend: the next open boots it */
+	if (ab->fw_deferred)
+		return 0;
+
 	reinit_completion(&ab->restart_completed);
 	ret = ath12k_hif_power_up(ab);
 	if (ret)
@@ -240,14 +312,50 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 }
 EXPORT_SYMBOL(ath12k_core_resume_early);
 
+/*
+ * Wi-Fi was closed (no interface up) when the system suspended, so the chip
+ * was powered down; it is booted again only when Wi-Fi is opened, as on
+ * Android, where a closed radio stays off. The system resume then does not
+ * wait about a second for the firmware, and the short wakeups of a phone on
+ * mobile data, or with Wi-Fi switched off, do not boot it at all.
+ */
+int ath12k_core_resume_deferred(struct ath12k_base *ab)
+{
+	long time_left;
+	int ret;
+
+	if (!READ_ONCE(ab->fw_deferred))
+		return 0;
+
+	WRITE_ONCE(ab->fw_deferred, false);
+	reinit_completion(&ab->restart_completed);
+	ret = ath12k_hif_power_up(ab);
+	if (ret) {
+		WRITE_ONCE(ab->fw_deferred, true);
+		ath12k_warn(ab, "failed to power up the firmware on open: %d\n", ret);
+		return ret;
+	}
+
+	time_left = wait_for_completion_timeout(&ab->restart_completed,
+						ATH12K_RESET_TIMEOUT_HZ);
+	if (time_left == 0) {
+		ath12k_warn(ab, "timeout waiting for the firmware on open\n");
+		return -ETIMEDOUT;
+	}
+
+	ath12k_dbg(ab, ATH12K_DBG_BOOT, "firmware booted on open\n");
+	return 0;
+}
+EXPORT_SYMBOL(ath12k_core_resume_deferred);
+
 int ath12k_core_resume(struct ath12k_base *ab)
 {
 	long time_left;
 	int ret;
 
 	ret = ath12k_core_continue_suspend_resume(ab);
-	if (ret <= 0)
-		return ret;
+	if (ret <= 0 || ab->fw_deferred)
+		return ret <= 0 ? ret : 0;
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);
@@ -2360,6 +2468,9 @@ int ath12k_core_init(struct ath12k_base *ab)
 
 	mutex_unlock(&ag->mutex);
 
+	ab->pm_nb.notifier_call = ath12k_core_pm_notify;
+	register_pm_notifier(&ab->pm_nb);
+
 	return 0;
 
 err_unassign_hw_group:
@@ -2370,6 +2481,7 @@ err_unassign_hw_group:
 
 void ath12k_core_deinit(struct ath12k_base *ab)
 {
+	unregister_pm_notifier(&ab->pm_nb);
 	ath12k_core_hw_group_destroy(ab->ag);
 	ath12k_core_hw_group_unassign(ab);
 }

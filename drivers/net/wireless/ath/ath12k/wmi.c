@@ -418,6 +418,10 @@ int ath12k_wmi_cmd_send(struct ath12k_wmi_pdev *wmi, struct sk_buff *skb,
 
 	might_sleep();
 
+	/* Powered down with Wi-Fi closed (ath12k_core_resume_deferred) */
+	if (READ_ONCE(wmi_ab->ab->fw_deferred))
+		return -ESHUTDOWN;
+
 	wait_event_timeout(wmi_ab->tx_credits_wq, ({
 		ret = ath12k_wmi_cmd_send_nowait(wmi, skb, cmd_id);
 

@@ -10000,6 +10000,13 @@ int ath12k_mac_op_start(struct ieee80211_hw *hw)
 
 	lockdep_assert_wiphy(hw->wiphy);
 
+	/* Powered down in a suspend with Wi-Fi closed: boot it again now */
+	for_each_ar(ah, ar, i) {
+		ret = ath12k_core_resume_deferred(ar->ab);
+		if (ret)
+			return ret;
+	}
+
 	ath12k_drain_tx(ah);
 
 	guard(mutex)(&ah->hw_mutex);
