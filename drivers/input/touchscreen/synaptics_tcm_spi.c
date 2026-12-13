@@ -229,6 +229,7 @@ struct syna_tcm {
 	struct regulator *avdd;
 
 	struct work_struct reinit_work;
+	struct work_struct rearm_gesture_work;
 	struct delayed_work resume_work;
 
 	/* Serialises the (re)initialisation of the controller. */
@@ -745,10 +746,13 @@ static bool syna_tcm_report_gesture(struct syna_tcm *ts)
 			ts->fod_contact = true;
 		}
 		return true;
-	} else if (gesture.code == SYNA_TCM_GESTURE_FOD_UP && ts->fod_contact) {
+	} else if ((gesture.code == SYNA_TCM_GESTURE_FOD_UP ||
+		    gesture.code == 0x00) && ts->fod_contact) {
 		ts->fod_ups++;
 		syna_tcm_release_contacts(ts);
 		ts->fod_contact = false;
+		if (ts->gesture_mode && READ_ONCE(ts->panel_off))
+			schedule_work(&ts->rearm_gesture_work);
 		return true;
 	}
 
@@ -1529,6 +1533,7 @@ static void syna_tcm_stop(void *data)
 	}
 
 	cancel_work_sync(&ts->reinit_work);
+	cancel_work_sync(&ts->rearm_gesture_work);
 	cancel_delayed_work_sync(&ts->resume_work);
 }
 
@@ -1638,8 +1643,10 @@ static int syna_tcm_apply_mode(struct syna_tcm *ts, bool screen_off)
 	lockdep_assert_held(&ts->reset_lock);
 	scoped_guard(mutex, &ts->io_lock) {
 		ts->report_touch = false;
-		if (screen_off && !ts->fod_contact)
+		if (screen_off || ts->fod_contact) {
 			syna_tcm_release_contacts(ts);
+			ts->fod_contact = false;
+		}
 	}
 	/* Factory mask bit zero enables double tap; TOUCH_HOLD is independent.
 	 * These are volatile dynamic settings, never firmware/flash writes.
@@ -1675,6 +1682,19 @@ static int syna_tcm_apply_mode(struct syna_tcm *ts, bool screen_off)
 	dev_info(&ts->spi->dev, "screen=%s gesture=%u verified=%u transition=%llu us\n",
 		 screen_off ? "off" : "on", screen_off, !error, ts->mode_us);
 	return error;
+}
+
+static void syna_tcm_rearm_gesture_work(struct work_struct *work)
+{
+	struct syna_tcm *ts = container_of(work, struct syna_tcm, rearm_gesture_work);
+
+	guard(mutex)(&ts->reset_lock);
+	if (!READ_ONCE(ts->panel_off) || READ_ONCE(ts->suspended) ||
+	    !ts->gesture_mode || ts->fod_contact)
+		return;
+	syna_tcm_config_value(ts, SYNA_TCM_DC_TOUCH_HOLD, 0);
+	syna_tcm_config_value(ts, SYNA_TCM_DC_GESTURE, 0);
+	syna_tcm_apply_mode(ts, true);
 }
 
 static int syna_tcm_panel_prepared(struct drm_panel_follower *follower)
@@ -1874,6 +1894,7 @@ static int syna_tcm_probe(struct spi_device *spi)
 	init_completion(&ts->reset_done);
 	init_waitqueue_head(&ts->frame_wait);
 	INIT_WORK(&ts->reinit_work, syna_tcm_reinit_work);
+	INIT_WORK(&ts->rearm_gesture_work, syna_tcm_rearm_gesture_work);
 	INIT_DELAYED_WORK(&ts->resume_work, syna_tcm_resume_work);
 
 	error = devm_add_action_or_reset(dev, syna_tcm_free_buffers, ts);
@@ -2006,6 +2027,7 @@ static int syna_tcm_suspend(struct device *dev)
 
 	cancel_delayed_work_sync(&ts->resume_work);
 	cancel_work_sync(&ts->reinit_work);
+	cancel_work_sync(&ts->rearm_gesture_work);
 
 	if (ts->has_panel && device_may_wakeup(dev)) {
 		guard(mutex)(&ts->reset_lock);
