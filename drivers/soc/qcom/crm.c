@@ -1322,57 +1322,64 @@ static const struct of_device_id crm_drv_match[] = {
 };
 MODULE_DEVICE_TABLE(of, crm_drv_match);
 
-static int crm_resume_noirq(struct device *dev)
+int crm_hw_drv_wait_settled(const struct device *dev, u32 drv_id, u32 timeout_us)
 {
 	struct crm_drv_top *crm = dev_get_drvdata(dev);
-	const struct crm_desc *desc = crm->desc;
-	u32 i;
+	const struct crm_desc *desc;
+	struct crm_hw_drv *hw;
+	void __iomem *pwr_reg, *st_reg;
+	ktime_t start;
+	u32 off, pwr, st, want;
 
-	if (!crm || !desc->hw_drv_ctrl_regs[HW_PWR_STATE])
+	if (!crm || !crm->desc->hw_drv_ctrl_regs[HW_PWR_STATE])
 		return 0;
 
-	/*
-	 * Wait for any in-flight HW DRV VCD0 transition (such as pc 0e
-	 * ramping down 4->1 after an endpoint beacon wake) to finish BEFORE
-	 * the PCIe consumer's genpd_resume_noirq re-enables gcc_pcie_0_gdsc
-	 * and refclk, which would otherwise stall the CRM VCD sequencer.
-	 */
-	for (i = 0; i < crm->num_hw_drvs; i++) {
-		struct crm_hw_drv *hw = &crm->hw_drvs[i];
-		u32 off = hw->drv_id * desc->hw_drv_ctrl_regs[HW_CTRL_DISTANCE];
-		void __iomem *pwr_reg = crm->base + off + desc->hw_drv_ctrl_regs[HW_PWR_STATE];
-		void __iomem *st_reg = crm->base + off + 0x28;
-		ktime_t start;
-		u32 pwr, st, want;
+	desc = crm->desc;
+	hw = crm_find_hw_drv(dev, drv_id);
+	if (!hw || !hw->num_perf_ol || hw->perf_ol[0][0] == hw->perf_ol[0][1])
+		return 0;
 
-		if (!hw->num_perf_ol || hw->perf_ol[0][0] == hw->perf_ol[0][1])
-			continue;
+	off = hw->drv_id * desc->hw_drv_ctrl_regs[HW_CTRL_DISTANCE];
+	pwr_reg = crm->base + off + desc->hw_drv_ctrl_regs[HW_PWR_STATE];
+	st_reg = crm->base + off + 0x28;
 
+	pwr = readl_relaxed(pwr_reg) & 0x1;
+	st = readl_relaxed(st_reg);
+	want = hw->perf_ol[0][pwr];
+	if (!(st & BIT(31)) && (st & 0x7) == want)
+		return 0;
+
+	start = ktime_get();
+	for (;;) {
+		if (ktime_us_delta(ktime_get(), start) >= timeout_us) {
+			dev_warn(dev, "HW DRV %u: VCD0 did not settle in %u us (pwr %u, st %#x, want %u)\n",
+				 hw->drv_id, timeout_us, pwr, st, want);
+			return -ETIMEDOUT;
+		}
+		udelay(100);
 		pwr = readl_relaxed(pwr_reg) & 0x1;
 		st = readl_relaxed(st_reg);
 		want = hw->perf_ol[0][pwr];
-		if (!(st & BIT(31)) && (st & 0x7) == want)
-			continue;
-
-		start = ktime_get();
-		for (;;) {
-			if (ktime_us_delta(ktime_get(), start) >= 30000) {
-				dev_warn(dev, "HW DRV %u: VCD0 did not settle before resume (pwr %u, st %#x, want %u)\n",
-					 hw->drv_id, pwr, st, want);
-				break;
-			}
-			udelay(100);
-			pwr = readl_relaxed(pwr_reg) & 0x1;
-			st = readl_relaxed(st_reg);
-			want = hw->perf_ol[0][pwr];
-			if (!(st & BIT(31)) && (st & 0x7) == want) {
-				dev_info(dev, "HW DRV %u: VCD0 settled before resume in %lld us (pwr %u, st %#x)\n",
-					 hw->drv_id, ktime_us_delta(ktime_get(), start),
-					 pwr, st);
-				break;
-			}
+		if (!(st & BIT(31)) && (st & 0x7) == want) {
+			dev_info(dev, "HW DRV %u: VCD0 settled in %lld us (pwr %u, st %#x)\n",
+				 hw->drv_id, ktime_us_delta(ktime_get(), start),
+				 pwr, st);
+			return 0;
 		}
 	}
+}
+EXPORT_SYMBOL_GPL(crm_hw_drv_wait_settled);
+
+static int crm_resume_noirq(struct device *dev)
+{
+	struct crm_drv_top *crm = dev_get_drvdata(dev);
+	u32 i;
+
+	if (!crm)
+		return 0;
+
+	for (i = 0; i < crm->num_hw_drvs; i++)
+		crm_hw_drv_wait_settled(dev, crm->hw_drvs[i].drv_id, 30000);
 
 	return 0;
 }

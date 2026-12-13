@@ -52,6 +52,7 @@ int crm_write_hw_perf_ol(const struct device *dev, u32 drv_id, u32 pwr_state,
 			 u32 resource_idx, u32 level);
 int crm_write_hw_pwr_states(const struct device *dev, u32 drv_id);
 int crm_hw_drv_switch_pending(const struct device *dev, u32 drv_id);
+int crm_hw_drv_wait_settled(const struct device *dev, u32 drv_id, u32 timeout_us);
 #else
 
 static inline int crm_write_perf_ol(const struct device *dev,
@@ -79,6 +80,12 @@ static inline int crm_write_hw_pwr_states(const struct device *dev, u32 drv_id)
 { return -ENODEV; }
 
 static inline int crm_hw_drv_switch_pending(const struct device *dev, u32 drv_id)
+{
+	return 0;
+}
+
+static inline int crm_hw_drv_wait_settled(const struct device *dev, u32 drv_id,
+					  u32 timeout_us)
 {
 	return 0;
 }
