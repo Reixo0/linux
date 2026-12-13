@@ -24,7 +24,6 @@
 struct smp2p_sleepstate {
 	struct device *dev;
 	struct qcom_smem_state *state;
-	struct wakeup_source *ws;
 	struct notifier_block pm_nb;
 };
 
@@ -51,8 +50,10 @@ static irqreturn_t smp2p_sleepstate_irq(int irq, void *data)
 {
 	struct smp2p_sleepstate *ss = data;
 
-	dev_dbg(ss->dev, "remote asks the host to stay awake\n");
-	pm_wakeup_ws_event(ss->ws, SLEEPSTATE_WAKE_MS, true);
+	if (device_may_wakeup(ss->dev)) {
+		dev_dbg(ss->dev, "remote asks the host to stay awake\n");
+		pm_wakeup_event(ss->dev, SLEEPSTATE_WAKE_MS);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -74,37 +75,35 @@ static int smp2p_sleepstate_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(ss->state),
 				     "no sleepstate smem state\n");
 
-	ss->ws = wakeup_source_register(dev, "smp2p-sleepstate");
-	if (!ss->ws)
-		return -ENOMEM;
+	/*
+	 * Keep wakeup disabled by default: the ADSP toggles sleepstate_see
+	 * periodically while awake and on suspend entry, which otherwise holds
+	 * a wakeup source and aborts suspend. The outbound SLEEPSTATE_AWAKE
+	 * handshake still runs on suspend/resume.
+	 */
+	device_init_wakeup(dev, false);
 
 	irq = platform_get_irq(pdev, 0);
-	if (irq < 0) {
-		ret = irq;
-		goto unregister_ws;
-	}
+	if (irq < 0)
+		return irq;
 
 	ret = devm_request_threaded_irq(dev, irq, NULL, smp2p_sleepstate_irq,
 					IRQF_ONESHOT, "smp2p-sleepstate", ss);
 	if (ret) {
 		dev_err(dev, "cannot request irq: %d\n", ret);
-		goto unregister_ws;
+		return ret;
 	}
 
 	ss->pm_nb.notifier_call = smp2p_sleepstate_pm_notify;
 	ret = register_pm_notifier(&ss->pm_nb);
 	if (ret)
-		goto unregister_ws;
+		return ret;
 
 	qcom_smem_state_update_bits(ss->state, SLEEPSTATE_AWAKE,
 				    SLEEPSTATE_AWAKE);
 	platform_set_drvdata(pdev, ss);
 
 	return 0;
-
-unregister_ws:
-	wakeup_source_unregister(ss->ws);
-	return ret;
 }
 
 static void smp2p_sleepstate_remove(struct platform_device *pdev)
@@ -112,7 +111,7 @@ static void smp2p_sleepstate_remove(struct platform_device *pdev)
 	struct smp2p_sleepstate *ss = platform_get_drvdata(pdev);
 
 	unregister_pm_notifier(&ss->pm_nb);
-	wakeup_source_unregister(ss->ws);
+	device_init_wakeup(&pdev->dev, false);
 }
 
 static const struct of_device_id smp2p_sleepstate_of_match[] = {
