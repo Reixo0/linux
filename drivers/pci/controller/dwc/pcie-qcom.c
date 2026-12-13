@@ -1659,6 +1659,7 @@ static int qcom_pcie_cesta_probe(struct qcom_pcie *pcie, struct platform_device 
 	c->level = (speed > 0 ? speed : 3) + 1;
 	c->drv = 0;
 	c->crm = crm;
+	device_link_add(dev, crm, DL_FLAG_STATELESS);
 
 	dev_info(dev, "CESTA: HW DRV %u, active level %u\n", c->drv, c->level);
 
@@ -1868,7 +1869,9 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
 
 	if (pcie->cesta.crm) {
 		qcom_pcie_cesta_load_sm(pcie);
-		qcom_pcie_cesta_vote(pcie, QCOM_PCIE_CESTA_D0);
+		ret = qcom_pcie_cesta_vote(pcie, QCOM_PCIE_CESTA_D0);
+		if (ret)
+			goto err_deinit;
 	}
 
 	ret = qcom_pcie_phy_power_on(pcie);
