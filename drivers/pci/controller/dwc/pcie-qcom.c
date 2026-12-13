@@ -26,6 +26,7 @@
 #include <linux/pci.h>
 #include <linux/pci-ecam.h>
 #include <linux/pci-pwrctrl.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
@@ -1816,6 +1817,32 @@ static int qcom_pcie_cesta_resume(struct qcom_pcie *pcie)
 		dev_err(dev, "CESTA: cannot enable clocks: %d\n", ret);
 		return ret;
 	}
+
+	/*
+	 * If the host resumed during the ~3.5 ms window while the CESTA SM
+	 * was ramping down (pc 0x0e, 4->1), genpd_resume_noirq just re-enabled
+	 * gcc_pcie_0_gdsc and stalled the CRM VCD sequencer. Release clocks
+	 * and GDSC briefly (before turning PHY refclk back on) so the
+	 * sequencer finishes 4->1 cleanly, then re-enable them.
+	 */
+	if ((readl(c->sm + 0x1088) & 0xff) == 0x0e) {
+		struct generic_pm_domain *genpd = dev->pm_domain ?
+			pd_to_genpd(dev->pm_domain) : NULL;
+
+		dev_warn(dev, "CESTA: resume caught SM at pc 0x0e, releasing GDSC/clks to settle\n");
+		clk_bulk_disable_unprepare(res->num_clks, res->clks);
+		if (genpd && genpd->power_off)
+			genpd->power_off(genpd);
+		crm_hw_drv_wait_settled(c->crm, c->drv, 30000);
+		if (genpd && genpd->power_on)
+			genpd->power_on(genpd);
+		ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
+		if (ret) {
+			dev_err(dev, "CESTA: cannot re-enable clocks after settle: %d\n", ret);
+			return ret;
+		}
+	}
+
 	list_for_each_entry(port, &pcie->ports, list) {
 		ret = phy_notify_state(port->phy, exit);
 		if (ret)
