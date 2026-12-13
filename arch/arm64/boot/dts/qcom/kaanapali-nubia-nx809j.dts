@@ -286,6 +286,7 @@
 			linux,code = <SW_PEN_INSERTED>;
 			gpios = <&tlmm 97 GPIO_ACTIVE_LOW>;
 			debounce-interval = <30>;
+			wakeup-source;
 		};
 	};
 
