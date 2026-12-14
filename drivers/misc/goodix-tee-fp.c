@@ -296,16 +296,31 @@ static void goodix_fp_remove(struct platform_device *pdev)
 static int goodix_fp_suspend(struct device *dev)
 {
 	struct goodix_fp *fp = dev_get_drvdata(dev);
-	int ret;
 
 	mutex_lock(&fp->lock);
-	/* Retained sensor sleep and wake-on-finger need separate validation. */
-	ret = fp->powered ? -EBUSY : 0;
+	/* Keep VDD and reset state across s2idle so the sensor stays in its
+	 * low-power sleep mode for screen-off unlock (touchscreen is the wake
+	 * source). Quiesce the non-wake sensor IRQ while suspended.
+	 */
+	if (fp->powered)
+		disable_irq(fp->irq);
 	mutex_unlock(&fp->lock);
-	return ret;
+	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(goodix_fp_pm_ops, goodix_fp_suspend, NULL);
+static int goodix_fp_resume(struct device *dev)
+{
+	struct goodix_fp *fp = dev_get_drvdata(dev);
+
+	mutex_lock(&fp->lock);
+	if (fp->powered)
+		enable_irq(fp->irq);
+	mutex_unlock(&fp->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(goodix_fp_pm_ops, goodix_fp_suspend,
+				goodix_fp_resume);
 
 static const struct of_device_id goodix_fp_of_match[] = {
 	{ .compatible = "goodix,gum5228" },
