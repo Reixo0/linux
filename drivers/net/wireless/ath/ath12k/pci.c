@@ -1665,6 +1665,14 @@ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
 	ath12k_pci_sw_reset(ab_pci->ab, false);
 }
 
+static int ath12k_pci_resume_bus(struct ath12k_base *ab)
+{
+	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+
+	ab_pci->pdev->defer_resume = 0;
+	return pci_host_resume_deferred(ab_pci->pdev);
+}
+
 static const struct ath12k_hif_ops ath12k_pci_hif_ops = {
 	.start = ath12k_pci_start,
 	.stop = ath12k_pci_stop,
@@ -1672,6 +1680,7 @@ static const struct ath12k_hif_ops ath12k_pci_hif_ops = {
 	.write32 = ath12k_pci_write32,
 	.power_down = ath12k_pci_power_down,
 	.power_up = ath12k_pci_power_up,
+	.resume_bus = ath12k_pci_resume_bus,
 	.suspend = ath12k_pci_hif_suspend,
 	.resume = ath12k_pci_hif_resume,
 	.irq_enable = ath12k_pci_ext_irq_enable,
@@ -1883,6 +1892,9 @@ static void ath12k_pci_remove(struct pci_dev *pdev)
 
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
 
+	if (READ_ONCE(ab->fw_deferred))
+		ath12k_pci_resume_bus(ab);
+
 	if (test_bit(ATH12K_FLAG_QMI_FAIL, &ab->dev_flags)) {
 		ath12k_pci_power_down(ab, false);
 		goto qmi_fail;
@@ -1939,6 +1951,8 @@ static void ath12k_pci_shutdown(struct pci_dev *pdev)
 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
 
 	ath12k_pci_set_irq_affinity_hint(ab_pci, NULL);
+	if (READ_ONCE(ab->fw_deferred))
+		return;
 	ath12k_pci_hw_group_power_down(ab->ag);
 }
 
@@ -1969,11 +1983,14 @@ static __maybe_unused int ath12k_pci_pm_resume(struct device *dev)
 static __maybe_unused int ath12k_pci_pm_suspend_late(struct device *dev)
 {
 	struct ath12k_base *ab = dev_get_drvdata(dev);
+	struct pci_dev *pdev = to_pci_dev(dev);
 	int ret;
 
 	ret = ath12k_core_suspend_late(ab);
 	if (ret)
 		ath12k_warn(ab, "failed to late suspend core: %d\n", ret);
+
+	pdev->defer_resume = !ret && READ_ONCE(ab->fw_deferred);
 
 	/*
 	 * Suspended into wake-on-WLAN on a host that keeps the link, the chip

@@ -20,6 +20,7 @@ struct ath12k_hif_ops {
 	void (*stop)(struct ath12k_base *ab);
 	int (*power_up)(struct ath12k_base *ab);
 	void (*power_down)(struct ath12k_base *ab, bool is_suspend);
+	int (*resume_bus)(struct ath12k_base *ab);
 	int (*suspend)(struct ath12k_base *ab);
 	int (*resume)(struct ath12k_base *ab);
 	int (*map_service_to_pipe)(struct ath12k_base *ab, u16 service_id,
@@ -151,6 +152,14 @@ static inline void ath12k_hif_write32(struct ath12k_base *ab, u32 address,
 				      u32 data)
 {
 	ab->hif.ops->write32(ab, address, data);
+}
+
+static inline int ath12k_hif_resume_bus(struct ath12k_base *ab)
+{
+	if (ab->hif.ops->resume_bus)
+		return ab->hif.ops->resume_bus(ab);
+
+	return 0;
 }
 
 static inline int ath12k_hif_power_up(struct ath12k_base *ab)

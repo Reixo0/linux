@@ -431,6 +431,7 @@ struct pci_dev {
 						   decoding during BAR sizing */
 	unsigned int	wakeup_prepared:1;
 	unsigned int	skip_bus_pm:1;	/* Internal: Skip bus-level PM */
+	unsigned int	defer_resume:1;	/* Endpoint allows deferring host resume */
 	unsigned int	ignore_hotplug:1;	/* Ignore hotplug events */
 	unsigned int	hotplug_user_indicators:1; /* SlotCtl indicators
 						      controlled exclusively by
@@ -702,6 +703,10 @@ struct pci_host_bridge {
 						   system suspend is broken */
 	unsigned int	suspend_keeps_link:1;	/* Link held in L1SS through
 						   system suspend */
+	unsigned int	resume_deferred:1;	/* Host stayed powered off
+						   across system resume */
+
+	int (*resume_deferred_host)(struct pci_host_bridge *bridge);
 
 	/* Resource alignment requirements */
 	resource_size_t (*align_resource)(struct pci_dev *dev,
@@ -1586,6 +1591,7 @@ int pci_enable_wake(struct pci_dev *dev, pci_power_t state, bool enable);
 int pci_wake_from_d3(struct pci_dev *dev, bool enable);
 int pci_prepare_to_sleep(struct pci_dev *dev);
 int pci_back_from_sleep(struct pci_dev *dev);
+int pci_host_resume_deferred(struct pci_dev *pdev);
 bool pci_dev_run_wake(struct pci_dev *dev);
 void pci_d3cold_enable(struct pci_dev *dev);
 void pci_d3cold_disable(struct pci_dev *dev);
