@@ -7853,47 +7853,53 @@
 			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
 
 			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
-					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
 
 			operating-points-v2 = <&cpu_bwmon_opp_table>;
 
+			/*
+			 * Each step votes the LLCC and, as Android's llcc-ddr-vote
+			 * map does, a DDR floor that keeps memory up with the cache.
+			 */
 			cpu_bwmon_opp_table: opp-table {
 				compatible = "operating-points-v2";
 
 				opp-0 {
-					opp-peak-kBps = <4512000>;
+					opp-peak-kBps = <4512000 2188000>;
 				};
 
 				opp-1 {
-					opp-peak-kBps = <5600000>;
+					opp-peak-kBps = <5600000 2188000>;
 				};
 
 				opp-2 {
-					opp-peak-kBps = <8528000>;
+					opp-peak-kBps = <8528000 6220000>;
 				};
 
 				opp-3 {
-					opp-peak-kBps = <9689600>;
+					opp-peak-kBps = <9689600 8368000>;
 				};
 
 				opp-4 {
-					opp-peak-kBps = <12896000>;
+					opp-peak-kBps = <12896000 12748000>;
 				};
 
 				opp-5 {
-					opp-peak-kBps = <14928000>;
+					opp-peak-kBps = <14928000 14744000>;
 				};
 
 				opp-6 {
-					opp-peak-kBps = <17056000>;
+					opp-peak-kBps = <17056000 16896000>;
 				};
 
 				opp-7 {
-					opp-peak-kBps = <19376000>;
+					opp-peak-kBps = <19376000 19120000>;
 				};
 
 				opp-8 {
-					opp-peak-kBps = <21600000>;
+					opp-peak-kBps = <21600000 21332000>;
 				};
 			};
 		};
@@ -7906,7 +7912,9 @@
 			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
 
 			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
-					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
 
 			operating-points-v2 = <&cpu_bwmon_opp_table>;
 		};
