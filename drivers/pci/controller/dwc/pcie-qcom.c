@@ -1535,6 +1535,54 @@ enum qcom_pcie_cesta_state {
  * PERF_OL levels: 0 off, 1 L1ss sleep, 2 + n Gen n + 1. Power state 0 of the
  * HW DRV is the link sleeping in L1ss, power state 1 the link active.
  */
+static bool cesta_bw_pt = true;
+module_param(cesta_bw_pt, bool, 0644);
+MODULE_PARM_DESC(cesta_bw_pt, "Drive PCIe CRM BW_PT BCM votes for CESTA (default: true)");
+
+static void qcom_pcie_cesta_cache_bw_pt(struct qcom_pcie *pcie,
+					enum qcom_pcie_cesta_state state)
+{
+	/*
+	 * Kaanapali pcie_crm_hw_0 BCM pass-through slots (decoded from vendor
+	 * icc-bcm-voter.ko + pcie_crm_hw_drv_0 capture):
+	 *   0: MC0, 1: SH0, 2: SH1, 3: SN4, 5: ACV (4 = IP0 unused by PCIe).
+	 * Active vote = commit|valid|x<<14|y; zero vote = commit|valid (0x60000000).
+	 * D0: states 0 & 1 active; DRV: state 0 zero (L1ss sleep), state 1 active;
+	 * D3cold: all states zero.
+	 */
+	static const struct {
+		u32 res;
+		u32 active;
+	} slots[] = {
+		{ 0, 0x60004001 }, /* MC0 */
+		{ 1, 0x60004001 }, /* SH0 */
+		{ 2, 0x60000001 }, /* SH1 */
+		{ 3, 0x60004001 }, /* SN4 */
+		{ 5, 0x60000000 }, /* ACV */
+	};
+	struct qcom_pcie_cesta *c = &pcie->cesta;
+	bool st0_active = (state == QCOM_PCIE_CESTA_D0);
+	bool st1_active = (state == QCOM_PCIE_CESTA_D0 ||
+			   state == QCOM_PCIE_CESTA_DRV);
+	int i, st;
+
+	for (i = 0; i < ARRAY_SIZE(slots); i++) {
+		for (st = 0; st < 5; st++) {
+			u32 val = 0;
+
+			if (cesta_bw_pt) {
+				if (st == 0 && st0_active)
+					val = slots[i].active;
+				else if (st == 1 && st1_active)
+					val = slots[i].active;
+				else
+					val = 0x60000000;
+			}
+			crm_write_hw_bw_pt(c->crm, c->drv, st, slots[i].res, val);
+		}
+	}
+}
+
 static int qcom_pcie_cesta_vote(struct qcom_pcie *pcie,
 				enum qcom_pcie_cesta_state state)
 {
@@ -1555,6 +1603,7 @@ static int qcom_pcie_cesta_vote(struct qcom_pcie *pcie,
 		break;
 	}
 
+	qcom_pcie_cesta_cache_bw_pt(pcie, state);
 	ret = crm_write_hw_perf_ol(c->crm, c->drv, 0, c->drv, sleep);
 	if (!ret)
 		ret = crm_write_hw_perf_ol(c->crm, c->drv, 1, c->drv, active);
@@ -1860,20 +1909,27 @@ static int qcom_pcie_cesta_resume(struct qcom_pcie *pcie)
 	}
 
 	/*
-	 * If the host resumed during the ~3.5 ms window while the CESTA SM
-	 * was ramping down (pc 0x0e, 4->1), genpd_resume_noirq just re-enabled
-	 * gcc_pcie_0_gdsc and stalled the CRM VCD sequencer. Release clocks
-	 * and GDSC briefly (before turning PHY refclk back on) so the
-	 * sequencer finishes 4->1 cleanly, then re-enable them.
+	 * If the host resumed while the CESTA SM was still ramping down to
+	 * settled sleep (pc 0x18) — e.g. at pc 0x08 or pc 0x0e after an
+	 * endpoint wake or brief sleep — genpd_resume_noirq just re-enabled
+	 * gcc_pcie_0_gdsc and stalled the ramp-down / CRM VCD sequencer.
+	 * Release clocks and GDSC briefly (before turning PHY refclk back on)
+	 * so the SM reaches pc 0x18 and VCD0 settles cleanly, then re-enable.
 	 */
-	if ((readl(c->sm + 0x1088) & 0xff) == 0x0e) {
+	val = readl(c->sm + 0x1088) & 0xff;
+	if (val != 0x18) {
 		struct generic_pm_domain *genpd = dev->pm_domain ?
 			pd_to_genpd(dev->pm_domain) : NULL;
 
-		dev_warn(dev, "CESTA: resume caught SM at pc 0x0e, releasing GDSC/clks to settle\n");
+		dev_warn(dev, "CESTA: resume caught SM at pc 0x%02x, releasing GDSC/clks to settle\n",
+			 val);
 		clk_bulk_disable_unprepare(res->num_clks, res->clks);
 		if (genpd && genpd->power_off)
 			genpd->power_off(genpd);
+		if (readl_poll_timeout_atomic(c->sm + 0x1088, val,
+					      (val & 0xff) == 0x18, 100, 30000))
+			dev_warn(dev, "CESTA: SM did not reach pc 0x18 before resume (now %#x)\n",
+				 val);
 		crm_hw_drv_wait_settled(c->crm, c->drv, 30000);
 		if (genpd && genpd->power_on)
 			genpd->power_on(genpd);
@@ -1884,32 +1940,41 @@ static int qcom_pcie_cesta_resume(struct qcom_pcie *pcie)
 		}
 	}
 
-	list_for_each_entry(port, &pcie->ports, list) {
-		ret = phy_notify_state(port->phy, exit);
-		if (ret)
-			dev_err(dev, "CESTA: PHY did not leave DRV: %d\n", ret);
-	}
-
 	/* Debug, while CESTA is new: where the SM is when the system resumes. */
 	qcom_pcie_cesta_dump(pcie, "resume entry");
 
-	/* Wake the link first, then vote D0: the SM finishes its own wake. */
-	writel(readl(pcie->parf + PARF_PM_CTRL) | REQ_NOT_ENTR_L1,
-	       pcie->parf + PARF_PM_CTRL);
-	if (readl_poll_timeout_atomic(pcie->parf + PARF_LTSSM, val,
-				      FIELD_GET(PARF_LTSSM_STATE_MASK, val) == DW_PCIE_LTSSM_L0,
-				      100, 20000))
-		dev_err(dev, "CESTA: link did not leave L1, LTSSM %#x\n", val);
+	/*
+	 * Match Android's msm_pcie_drv_resume order: vote D0 (PERF_OL + BW_PT)
+	 * while pipe_clk / PHY DRV exit are still off so the CESTA sequencer
+	 * owns the clock mux until D0 completes; only then exit PHY DRV.
+	 */
 	ret = qcom_pcie_cesta_vote(pcie, QCOM_PCIE_CESTA_D0);
 	if (ret == -ETIMEDOUT)
 		ret = qcom_pcie_cesta_unstick_d0(pcie);
-	writel(readl(pcie->parf + PARF_PM_CTRL) & ~REQ_NOT_ENTR_L1,
-	       pcie->parf + PARF_PM_CTRL);
+
+	list_for_each_entry(port, &pcie->ports, list) {
+		int phy_ret = phy_notify_state(port->phy, exit);
+
+		if (phy_ret)
+			dev_err(dev, "CESTA: PHY did not leave DRV: %d\n", phy_ret);
+	}
 
 	writel(0, pcie->parf + PARF_CESTA_L1SS_SLEEP);
 	msm_gpio_wakeup_set(c->clkreq_pin, false);
 	writel(0, c->pdc + PCIE_PDC_MAP);
 	writel(PCIE_PDC_CFG_FALLING, c->pdc + PCIE_PDC_CFG);
+
+	/* Wake the link to L0 before the endpoint driver touches BAR0. */
+	writel(readl(pcie->parf + PARF_PM_CTRL) | REQ_NOT_ENTR_L1,
+	       pcie->parf + PARF_PM_CTRL);
+	if (!ret && readl_poll_timeout_atomic(pcie->parf + PARF_LTSSM, val,
+					      FIELD_GET(PARF_LTSSM_STATE_MASK, val) == DW_PCIE_LTSSM_L0,
+					      100, 50000)) {
+		dev_err(dev, "CESTA: link did not reach L0 after D0, LTSSM %#x\n", val);
+		ret = -ETIMEDOUT;
+	}
+	writel(readl(pcie->parf + PARF_PM_CTRL) & ~REQ_NOT_ENTR_L1,
+	       pcie->parf + PARF_PM_CTRL);
 
 	/* The endpoint's driver touches the link right after this. */
 	if (readl_poll_timeout(pcie->parf + PARF_LTSSM, val,
