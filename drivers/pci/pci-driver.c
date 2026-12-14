@@ -883,10 +883,20 @@ static void pcie_pme_root_status_cleanup(struct pci_dev *pci_dev)
 		pcie_clear_root_pme_status(pci_dev);
 }
 
+static bool pci_host_is_resume_deferred(struct pci_dev *pci_dev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pci_dev->bus);
+
+	return bridge && bridge->resume_deferred;
+}
+
 static int pci_pm_suspend(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+
+	if (pci_host_is_resume_deferred(pci_dev))
+		return 0;
 
 	pci_dev->skip_bus_pm = false;
 
@@ -946,6 +956,9 @@ static int pci_pm_suspend(struct device *dev)
 
 static int pci_pm_suspend_late(struct device *dev)
 {
+	if (pci_host_is_resume_deferred(to_pci_dev(dev)))
+		return 0;
+
 	if (dev_pm_skip_suspend(dev))
 		return 0;
 
@@ -959,6 +972,9 @@ static int pci_pm_suspend_noirq(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
 	bool skip_bus_pm;
+
+	if (pci_host_is_resume_deferred(pci_dev))
+		return 0;
 
 	if (dev_pm_skip_suspend(dev))
 		return 0;
@@ -1032,6 +1048,9 @@ static int pci_pm_resume_noirq(struct device *dev)
 	pci_power_t prev_state = pci_dev->current_state;
 	bool skip_bus_pm = pci_dev->skip_bus_pm;
 
+	if (pci_host_is_resume_deferred(pci_dev))
+		return 0;
+
 	if (dev_pm_skip_resume(dev))
 		return 0;
 
@@ -1061,6 +1080,9 @@ static int pci_pm_resume_noirq(struct device *dev)
 
 static int pci_pm_resume_early(struct device *dev)
 {
+	if (pci_host_is_resume_deferred(to_pci_dev(dev)))
+		return 0;
+
 	if (dev_pm_skip_resume(dev))
 		return 0;
 
@@ -1071,6 +1093,9 @@ static int pci_pm_resume(struct device *dev)
 {
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+
+	if (pci_host_is_resume_deferred(pci_dev))
+		return 0;
 
 	/*
 	 * This is necessary for the suspend error path in which resume is
@@ -1096,7 +1121,58 @@ static int pci_pm_resume(struct device *dev)
 	return 0;
 }
 
+static int pci_pm_resume_deferred_one(struct pci_dev *pci_dev, void *data)
+{
+	struct device *dev = &pci_dev->dev;
+	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+
+	pci_pm_default_resume_early(pci_dev);
+	pci_fixup_device(pci_fixup_resume_early, pci_dev);
+	pcie_pme_root_status_cleanup(pci_dev);
+	if (pm && pm->resume_noirq)
+		pm->resume_noirq(dev);
+
+	pci_resume_ptm(pci_dev);
+	pci_pm_default_resume(pci_dev);
+	if (pm) {
+		if (pm->resume)
+			pm->resume(dev);
+	} else {
+		pci_pm_reenable_device(pci_dev);
+	}
+
+	return 0;
+}
+
+int pci_host_resume_deferred(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+	int ret;
+
+	if (!bridge || !bridge->resume_deferred)
+		return 0;
+
+	if (!bridge->resume_deferred_host)
+		return -EOPNOTSUPP;
+
+	ret = bridge->resume_deferred_host(bridge);
+	if (ret)
+		return ret;
+
+	bridge->resume_deferred = 0;
+	pci_walk_bus(bridge->bus, pci_pm_resume_deferred_one, NULL);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pci_host_resume_deferred);
+
 #else /* !CONFIG_SUSPEND */
+
+int pci_host_resume_deferred(struct pci_dev *pdev)
+{
+	return 0;
+}
+EXPORT_SYMBOL_GPL(pci_host_resume_deferred);
 
 #define pci_pm_suspend		NULL
 #define pci_pm_suspend_late	NULL

@@ -2791,6 +2791,8 @@ static irqreturn_t qcom_pcie_wake_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static int qcom_pcie_resume_deferred_host(struct pci_host_bridge *bridge);
+
 static int qcom_pcie_probe(struct platform_device *pdev)
 {
 	struct qcom_pcie_perst *perst, *tmp_perst;
@@ -2965,8 +2967,11 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 	}
 
 	ret = dw_pcie_host_init(pp);
-	if (!ret && (pcie->drv_id >= 0 || pcie->cesta.crm))
-		pp->bridge->suspend_keeps_link = 1;
+	if (!ret) {
+		if (pcie->drv_id >= 0 || pcie->cesta.crm)
+			pp->bridge->suspend_keeps_link = 1;
+		pp->bridge->resume_deferred_host = qcom_pcie_resume_deferred_host;
+	}
 	if (ret) {
 		dev_err_probe(dev, ret, "cannot initialize host\n");
 		goto err_phy_exit;
@@ -3195,6 +3200,84 @@ static bool qcom_pcie_wake_armed(struct qcom_pcie *pcie)
 	return armed;
 }
 
+struct qcom_pcie_defer_check {
+	bool has_ep;
+	bool all_deferred;
+};
+
+static int qcom_pcie_defer_resume_one(struct pci_dev *pdev, void *data)
+{
+	struct qcom_pcie_defer_check *chk = data;
+
+	if (pci_is_bridge(pdev))
+		return 0;
+
+	chk->has_ep = true;
+	if (!pdev->defer_resume) {
+		chk->all_deferred = false;
+		return 1;
+	}
+
+	return 0;
+}
+
+static bool qcom_pcie_should_defer_resume(struct qcom_pcie *pcie)
+{
+	struct pci_host_bridge *bridge = pcie->pci->pp.bridge;
+	struct qcom_pcie_defer_check chk = { .all_deferred = true };
+
+	if (!bridge || !bridge->bus || !bridge->resume_deferred_host)
+		return false;
+
+	pci_walk_bus(bridge->bus, qcom_pcie_defer_resume_one, &chk);
+	return chk.has_ep && chk.all_deferred;
+}
+
+static int qcom_pcie_resume_deferred_host(struct pci_host_bridge *bridge)
+{
+	struct device *dev = bridge->dev.parent;
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	int ret;
+
+	if (!pcie || !pcie->pci->suspended)
+		return 0;
+
+	if (pcie->use_pm_opp) {
+		ret = qcom_pcie_set_max_opp(dev);
+		if (ret) {
+			dev_err(dev, "Failed to set max OPP: %d\n", ret);
+			return ret;
+		}
+	}
+
+	ret = icc_enable(pcie->icc_cpu);
+	if (ret) {
+		dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n", ret);
+		return ret;
+	}
+
+	ret = icc_enable(pcie->icc_mem);
+	if (ret) {
+		dev_err(dev, "Failed to enable PCIe-MEM interconnect path: %d\n", ret);
+		goto disable_icc_cpu;
+	}
+
+	ret = dw_pcie_resume_noirq(pcie->pci);
+	if (ret && ret != -ENODEV && ret != -EIO)
+		goto disable_icc_mem;
+
+	qcom_pcie_icc_opp_update(pcie);
+
+	return 0;
+
+disable_icc_mem:
+	icc_disable(pcie->icc_mem);
+disable_icc_cpu:
+	icc_disable(pcie->icc_cpu);
+
+	return ret;
+}
+
 static int qcom_pcie_drv_suspend(struct qcom_pcie *pcie)
 {
 	union phy_notify enter = { .pcie_state = PHY_PCIE_DRV_ENTER };
@@ -3302,6 +3385,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
+	if (pcie->pci->pp.bridge && pcie->pci->pp.bridge->resume_deferred)
+		return 0;
+
 	if (!qcom_pcie_drv_suspend(pcie))
 		return 0;
 
@@ -3320,6 +3406,11 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+
+		if (qcom_pcie_should_defer_resume(pcie)) {
+			pcie->pci->pp.bridge->resume_deferred = 1;
+			dev_dbg(dev, "deferring PCIe resume until endpoint opens\n");
+		}
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path
@@ -3365,6 +3456,9 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 
 	pcie = dev_get_drvdata(dev);
 	if (!pcie)
+		return 0;
+
+	if (pcie->pci->pp.bridge && pcie->pci->pp.bridge->resume_deferred)
 		return 0;
 
 	if (pcie->drv_active)

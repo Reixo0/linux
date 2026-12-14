@@ -327,6 +327,17 @@ int ath12k_core_resume_deferred(struct ath12k_base *ab)
 	if (!READ_ONCE(ab->fw_deferred))
 		return 0;
 
+	/*
+	 * Bring the host bus and endpoint config space back up first while
+	 * fw_deferred is still set so the PCI resume callback sees it as a
+	 * no-op instead of waiting on restart_completed.
+	 */
+	ret = ath12k_hif_resume_bus(ab);
+	if (ret) {
+		ath12k_warn(ab, "failed to resume host bus on open: %d\n", ret);
+		return ret;
+	}
+
 	WRITE_ONCE(ab->fw_deferred, false);
 	reinit_completion(&ab->restart_completed);
 	ret = ath12k_hif_power_up(ab);
