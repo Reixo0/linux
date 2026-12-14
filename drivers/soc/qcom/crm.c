@@ -320,6 +320,7 @@ struct crm_hw_drv {
 	u32 drv_id;
 	spinlock_t lock;
 	u32 (*perf_ol)[MAX_HW_DRV_PWR_STATES];
+	u32 (*bw_pt)[MAX_HW_DRV_PWR_STATES];
 	u32 num_perf_ol;
 	u32 num_bw_pt;
 };
@@ -815,6 +816,36 @@ int crm_write_hw_perf_ol(const struct device *dev, u32 drv_id, u32 pwr_state,
 EXPORT_SYMBOL_GPL(crm_write_hw_perf_ol);
 
 /**
+ * crm_write_hw_bw_pt() - Cache a HW DRV's BW_PT vote for one power state
+ * @dev: CRM device
+ * @drv_id: HW DRV number
+ * @pwr_state: Power state of the HW client
+ * @resource_idx: BW_PT node index
+ * @data: Encoded BCM command (0 or valid+commit bits with x/y votes)
+ *
+ * The vote takes effect with the next crm_write_hw_pwr_states().
+ *
+ * Return: 0 on success, -EINVAL for a bad DRV, state or resource index.
+ */
+int crm_write_hw_bw_pt(const struct device *dev, u32 drv_id, u32 pwr_state,
+		       u32 resource_idx, u32 data)
+{
+	struct crm_hw_drv *hw = crm_find_hw_drv(dev, drv_id);
+	unsigned long flags;
+
+	if (!hw || !hw->bw_pt || pwr_state >= MAX_HW_DRV_PWR_STATES ||
+	    resource_idx >= hw->num_bw_pt)
+		return -EINVAL;
+
+	spin_lock_irqsave(&hw->lock, flags);
+	hw->bw_pt[resource_idx][pwr_state] = data;
+	spin_unlock_irqrestore(&hw->lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(crm_write_hw_bw_pt);
+
+/**
  * crm_write_hw_pwr_states() - Apply a HW DRV's cached votes
  * @dev: CRM device
  * @drv_id: HW DRV number
@@ -863,17 +894,13 @@ int crm_write_hw_pwr_states(const struct device *dev, u32 drv_id)
 				       crm_hw_offset(crm, desc->hw_drv_perf_ol_vcd_regs,
 						     drv_id, r, st, ch));
 
-	/*
-	 * BW_PT slots stay empty: the bandwidth commands go through the
-	 * interconnect driver's own votes for now. Android writes BCM commands
-	 * here; the CRM keeps the link's bandwidth then, which is the next step.
-	 */
 	if (desc->crm_capability & BW_PT_VOTING_CAPABLE)
 		for (r = 0; r < hw->num_bw_pt; r++)
 			for (st = 0; st < MAX_HW_DRV_PWR_STATES; st++)
-				writel_relaxed(0, crm_hw_offset(crm,
-						desc->hw_drv_bw_pt_vote_vcd_regs,
-						drv_id, r, st, ch));
+				writel_relaxed(hw->bw_pt ? hw->bw_pt[r][st] : 0,
+					       crm_hw_offset(crm,
+							     desc->hw_drv_bw_pt_vote_vcd_regs,
+							     drv_id, r, st, ch));
 
 	writel(BIT(ch), sw);
 	ret = readl_poll_timeout_atomic(status, val, val & BIT(ch), 100,
@@ -943,6 +970,12 @@ static int crm_probe_hw_drvs(struct crm_drv_top *crm, u32 crm_cfg, u32 crm_cfg_2
 					   sizeof(*hw->perf_ol), GFP_KERNEL);
 		if (!hw->perf_ol)
 			return -ENOMEM;
+		if (crm->desc->crm_capability & BW_PT_VOTING_CAPABLE) {
+			hw->bw_pt = devm_kcalloc(crm->dev, hw->num_bw_pt ?: 1,
+						 sizeof(*hw->bw_pt), GFP_KERNEL);
+			if (!hw->bw_pt)
+				return -ENOMEM;
+		}
 	}
 	crm->num_hw_drvs = n;
 
