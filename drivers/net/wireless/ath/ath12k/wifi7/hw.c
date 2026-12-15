@@ -1186,6 +1186,10 @@ static const struct ath12k_hw_params ath12k_wifi7_hw_params[] = {
 
 		.host_alloc_ml_id = false,
 		.advertise_iface_mac_pool = true,
+		.max_htc_eps = 9,
+		.map_event_required = true,
+		.hybrid_bus_type = false,
+		.support_hw_link_id = false,
 	},
 };
 
