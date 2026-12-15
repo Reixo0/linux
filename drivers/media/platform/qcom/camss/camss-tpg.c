@@ -176,9 +176,9 @@ static int tpg_set_power(struct v4l2_subdev *sd, int on)
 			return ret;
 		}
 
-		tpg->res->hw_ops->hw_version(tpg);
-
 		tpg->res->hw_ops->reset(tpg);
+
+		tpg->res->hw_ops->hw_version(tpg);
 	} else {
 		camss_disable_clocks(tpg->nclocks, tpg->clock);
 
@@ -372,7 +372,8 @@ int msm_tpg_subdev_init(struct camss *camss,
 	if (!tpg->nclocks)
 		return 0;
 
-	tpg->clock = devm_kzalloc_objs(dev, *tpg->clock, tpg->nclocks);
+	tpg->clock = devm_kcalloc(dev, tpg->nclocks,
+				  sizeof(*tpg->clock), GFP_KERNEL);
 	if (!tpg->clock)
 		return -ENOMEM;
 
@@ -394,8 +395,8 @@ int msm_tpg_subdev_init(struct camss *camss,
 			continue;
 		}
 
-		clock->freq = devm_kzalloc_objs(dev, *clock->freq,
-						clock->nfreqs);
+		clock->freq = devm_kcalloc(dev, clock->nfreqs,
+					   sizeof(*clock->freq), GFP_KERNEL);
 		if (!clock->freq)
 			return -ENOMEM;
 
@@ -452,8 +453,7 @@ int msm_tpg_register_entity(struct tpg_device *tpg,
 {
 	struct v4l2_subdev *sd = &tpg->subdev;
 	struct device *dev = tpg->camss->dev;
-	u64 skip_mask = 0;
-	int ret, i;
+	int ret;
 
 	v4l2_subdev_init(sd, &tpg_v4l2_ops);
 	sd->internal_ops = &tpg_v4l2_internal_ops;
@@ -470,14 +470,9 @@ int msm_tpg_register_entity(struct tpg_device *tpg,
 		return ret;
 	}
 
-	/* The mode names are indexed by hardware payload mode, skip the gaps */
-	for (i = 0; i <= tpg->testgen.nmodes; i++)
-		if (!tpg->testgen.modes[i])
-			skip_mask |= BIT_ULL(i);
-
 	tpg->testgen_mode = v4l2_ctrl_new_std_menu_items(&tpg->ctrls,
 							 &tpg_ctrl_ops, V4L2_CID_TEST_PATTERN,
-							 tpg->testgen.nmodes, skip_mask, 0,
+							 tpg->testgen.nmodes, 0, 0,
 							 tpg->testgen.modes);
 	if (tpg->ctrls.error) {
 		dev_err(dev, "Failed to init ctrl: %d\n", tpg->ctrls.error);

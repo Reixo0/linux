@@ -165,13 +165,15 @@ static int csiphy_set_clock_rates_legacy(struct csiphy_device *csiphy)
 				if (min_rate < clock->freq[j])
 					break;
 
-			/*
-			 * The timer clock is only the reference for the
-			 * settle count and does not need to track the link
-			 * rate. Use the highest listed rate when the link is
-			 * faster than the table covers or unknown.`
-			 */
-			if (j == clock->nfreqs || min_rate == 0)
+			if (j == clock->nfreqs) {
+				dev_err(dev,
+					"Pixel clock is too high for CSIPHY\n");
+				return -EINVAL;
+			}
+
+			/* if sensor pixel clock is not available */
+			/* set highest possible CSIPHY clock rate */
+			if (min_rate == 0)
 				j = clock->nfreqs - 1;
 
 			round_rate = clk_round_rate(clock->clk, clock->freq[j]);
@@ -733,12 +735,16 @@ int msm_csiphy_subdev_init_legacy(struct camss *camss,
 	while (res->clock[csiphy->nclocks])
 		csiphy->nclocks++;
 
-	csiphy->clock = devm_kzalloc_objs(dev, *csiphy->clock, csiphy->nclocks);
+	csiphy->clock = devm_kcalloc(dev,
+				     csiphy->nclocks, sizeof(*csiphy->clock),
+				     GFP_KERNEL);
 	if (!csiphy->clock)
 		return -ENOMEM;
 
-	csiphy->rate_set = devm_kzalloc_objs(dev, *csiphy->rate_set,
-					     csiphy->nclocks);
+	csiphy->rate_set = devm_kcalloc(dev,
+					csiphy->nclocks,
+					sizeof(*csiphy->rate_set),
+					GFP_KERNEL);
 	if (!csiphy->rate_set)
 		return -ENOMEM;
 
@@ -760,8 +766,10 @@ int msm_csiphy_subdev_init_legacy(struct camss *camss,
 			continue;
 		}
 
-		clock->freq = devm_kzalloc_objs(dev, *clock->freq,
-						clock->nfreqs);
+		clock->freq = devm_kcalloc(dev,
+					   clock->nfreqs,
+					   sizeof(*clock->freq),
+					   GFP_KERNEL);
 		if (!clock->freq)
 			return -ENOMEM;
 
@@ -797,11 +805,6 @@ int msm_csiphy_subdev_init_legacy(struct camss *camss,
 	return ret;
 }
 
-/* Fallback to generic SDM845 compatible formats for non-legacy CSIPHYs */
-static const struct csiphy_subdev_resources csiphy_res_phy = {
-	.formats = &csiphy_formats_sdm845,
-};
-
 /*
  * msm_csiphy_subdev_init - Initialize CSIPHY device structure and resources
  * @camss: CAMSS structure
@@ -811,7 +814,7 @@ static const struct csiphy_subdev_resources csiphy_res_phy = {
  */
 int msm_csiphy_subdev_init(struct camss *camss, u8 port)
 {
-	const struct camss_subdev_resources *res = camss->res->csiphy_res;
+	const struct camss_subdev_resources *res = &camss->res->csiphy_res[port];
 	struct csiphy_device *csiphy = &camss->csiphy[port];
 	struct device *dev = camss->dev;
 	struct device_node *ep, *remote;
@@ -839,15 +842,10 @@ int msm_csiphy_subdev_init(struct camss *camss, u8 port)
 	}
 
 	csiphy->camss = camss;
-	if (res) {
-		csiphy->id = res[port].csiphy.id;
-		csiphy->res = &res[port].csiphy;
-	} else {
-		csiphy->id = port;
-		csiphy->res = &csiphy_res_phy;
-	}
+	csiphy->id = res->csiphy.id;
+	csiphy->res = &res->csiphy;
 
-	snprintf(csiphy->name, ARRAY_SIZE(csiphy->name), "csiphy%d", csiphy->id);
+	snprintf(csiphy->name, ARRAY_SIZE(csiphy->name), "csi%d", csiphy->id);
 
 	return 0;
 
@@ -883,7 +881,7 @@ static int csiphy_link_setup(struct media_entity *entity,
 		sd = media_entity_to_v4l2_subdev(remote->entity);
 		csid = v4l2_get_subdevdata(sd);
 
-		csiphy->cfg.csid_id = csid_hwid(csid);
+		csiphy->cfg.csid_id = csid->id;
 	}
 
 	return 0;
