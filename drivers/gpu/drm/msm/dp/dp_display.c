@@ -402,7 +402,7 @@ static int msm_dp_display_process_hpd_high(struct msm_dp_display_private *dp)
 	 * Without a stream that link belongs to the previous sink or pin
 	 * assignment: start again from the capabilities just read.
 	 */
-	if (!dp->msm_dp_display.power_on) {
+	if (!dp->msm_dp_display.active_stream_mask) {
 		dp->link->link_params.num_lanes = dp->panel->link_info.num_lanes;
 		dp->link->link_params.rate = dp->panel->link_info.rate;
 	}
@@ -552,7 +552,7 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 		ret = msm_dp_display_process_hpd_high(dp);
 
 		/* A running link that no longer fits needs a new modeset */
-		if (!ret && dp->msm_dp_display.power_on &&
+		if (!ret && dp->msm_dp_display.active_stream_mask &&
 		    msm_dp_display_link_exceeds_caps(dp))
 			msm_dp_display_link_bad(dp);
 
@@ -582,7 +582,7 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 	 * pin assignment that cannot take the running link needs a new
 	 * modeset instead, as does a link that does not train again.
 	 */
-	if (!ret && dp->link_lost && dp->msm_dp_display.power_on) {
+	if (!ret && dp->link_lost && dp->msm_dp_display.active_stream_mask) {
 		if (msm_dp_display_link_exceeds_caps(dp)) {
 			msm_dp_display_link_bad(dp);
 		} else {
@@ -650,7 +650,7 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 
 	msm_dp_display_reset_link_status(dp);
 
-	if (dp->msm_dp_display.power_on)
+	if (dp->msm_dp_display.active_stream_mask)
 		dp->link_lost = true;
 
 	/* Don't forget modes for eDP */

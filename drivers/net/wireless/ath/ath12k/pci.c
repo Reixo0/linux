@@ -403,7 +403,7 @@ static void ath12k_pci_config_wake_irq(struct ath12k_base *ab)
 	const struct ath12k_msi_user *user = NULL;
 	int i, irq, ret;
 
-	if (!test_bit(ATH12K_PCI_FLAG_MULTI_MSI_VECTORS, &ab_pci->flags))
+	if (!test_bit(ATH12K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags))
 		return;
 
 	for (i = 0; i < msi_config->total_users; i++)
@@ -425,7 +425,7 @@ static void ath12k_pci_config_wake_irq(struct ath12k_base *ab)
 	}
 
 	ab_pci->wake_irq = irq;
-	ab->wake_msi = ab_pci->msi_ep_base_data + user->base_vector;
+	ab->wake_msi = ab->msi.ep_base_data + user->base_vector;
 	ab->wake_msi_valid = true;
 	ath12k_dbg(ab, ATH12K_DBG_PCI, "wake msi data %u irq %d\n",
 		   ab->wake_msi, irq);

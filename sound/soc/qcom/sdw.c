@@ -208,7 +208,7 @@ void qcom_snd_sdw_shutdown(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *codec_dai;
 	int i;
 
-	if (!qcom_snd_is_sdw_dai(snd_soc_rtd_to_cpu(rtd, 0)->id))
+	if (!qcom_snd_is_sdw_dai(rtd))
 		return;
 	for_each_rtd_codec_dais(rtd, i, codec_dai) {
 		if (codec_dai->driver->ops && codec_dai->driver->ops->set_stream)

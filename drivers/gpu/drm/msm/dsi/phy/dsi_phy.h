@@ -111,7 +111,6 @@ struct msm_dsi_phy {
 	bool ahb_clk_enabled;
 
 	struct regulator_bulk_data *supplies;
-	struct clk *ahb_clk;
 
 	struct msm_dsi_dphy_timing timing;
 	const struct msm_dsi_phy_cfg *cfg;
