@@ -2733,12 +2733,12 @@
 			map-cpu5 {
 				/* 1670400 + 1977600 kHz */
 				trip = <&skin_cpu5>;
-				cooling-device = <&cpu0 16 16>, <&cpu6 17 17>;
+				cooling-device = <&cpu0 16 16>, <&cpu6 18 18>;
 			};
 			map-cpu6 {
 				/* 1440000 + 1632000 kHz */
 				trip = <&skin_cpu6>;
-				cooling-device = <&cpu0 18 18>, <&cpu6 20 20>;
+				cooling-device = <&cpu0 18 18>, <&cpu6 21 21>;
 			};
 			map-gpu1 {
 				/* 826 MHz */
