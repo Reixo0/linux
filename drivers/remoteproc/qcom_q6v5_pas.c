@@ -134,6 +134,7 @@ struct qcom_pas {
 	bool region_assign_shared;
 	int region_assign_vmid;
 	u64 region_assign_owners[MAX_ASSIGN_COUNT];
+	bool region_returned;
 
 	struct qcom_rproc_glink glink_subdev;
 	struct qcom_rproc_subdev smd_subdev;
@@ -305,10 +306,21 @@ static int qcom_pas_map_carveout(struct rproc *rproc, phys_addr_t mem_phys, size
 	return ret;
 }
 
+static int qcom_pas_assign_memory_region(struct qcom_pas *pas);
+static void qcom_pas_unassign_memory_region(struct qcom_pas *pas);
+
 static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
 	int ret;
+
+	/* A previous stop gave the regions back to HLOS: hand them over again */
+	if (pas->region_returned) {
+		ret = qcom_pas_assign_memory_region(pas);
+		if (ret)
+			return ret;
+		pas->region_returned = false;
+	}
 
 	ret = qcom_q6v5_prepare(&pas->q6v5);
 	if (ret)
@@ -466,6 +478,17 @@ static int qcom_pas_stop(struct rproc *rproc)
 
 	if (pas->smem_host_id)
 		ret = qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
+
+	/*
+	 * The PAS shutdown leaves the regions assigned to the remote. Restarting
+	 * it into them resets the SoC (seen on Kaanapali), so give them back
+	 * here and assign them again at the next start, like the downstream
+	 * driver does.
+	 */
+	if (pas->region_assign_idx && !pas->region_assign_shared) {
+		qcom_pas_unassign_memory_region(pas);
+		pas->region_returned = true;
+	}
 
 	return ret;
 }
@@ -1078,7 +1101,8 @@ static void qcom_pas_remove(struct platform_device *pdev)
 		qmi_tmd_exit(pas->tmd_inst);
 
 	qcom_q6v5_deinit(&pas->q6v5);
-	qcom_pas_unassign_memory_region(pas);
+	if (!pas->region_returned)
+		qcom_pas_unassign_memory_region(pas);
 	qcom_remove_glink_subdev(pas->rproc, &pas->glink_subdev);
 	qcom_remove_sysmon_subdev(pas->sysmon);
 	qcom_remove_smd_subdev(pas->rproc, &pas->smd_subdev);
