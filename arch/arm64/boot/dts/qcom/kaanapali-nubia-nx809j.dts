@@ -2662,22 +2662,22 @@
 				type = "passive";
 			};
 			skin_gpu1: gpu1 {
-				temperature = <40000>;
+				temperature = <52000>;
 				hysteresis = <2000>;
 				type = "passive";
 			};
 			skin_gpu2: gpu2 {
-				temperature = <42000>;
+				temperature = <56000>;
 				hysteresis = <2000>;
 				type = "passive";
 			};
 			skin_gpu3: gpu3 {
-				temperature = <44000>;
+				temperature = <60000>;
 				hysteresis = <2000>;
 				type = "passive";
 			};
 			skin_gpu4: gpu4 {
-				temperature = <48000>;
+				temperature = <64000>;
 				hysteresis = <2000>;
 				type = "passive";
 			};
