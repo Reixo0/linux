@@ -220,6 +220,8 @@ struct aw86927_data {
 	u8 clicks;
 	/* A click is playing out on its own: a stop does not cut it */
 	bool oneshot;
+	/* Retry counter if an I2C error prevents stopping an infinite loop */
+	u8 stop_retries;
 	/* The LRA's resonance in 0.1 Hz ("awinic,f0-decihertz", stock f0_pre) */
 	u32 f0;
 	/* The unit's f0 calibration ("awinic,trim-lra"), -1 for none */
@@ -376,6 +378,7 @@ static int aw86927_ff_playback(struct input_dev *dev, int effect_id, int value)
 	}
 
 	cancel_delayed_work(&haptics->stop_work);
+	haptics->stop_retries = 0;
 	haptics->level = level;
 	haptics->length = level ? effect->replay.length : 0;
 	schedule_work(&haptics->play_work);
@@ -542,6 +545,12 @@ static void aw86927_haptics_play_work(struct work_struct *work)
 		err = 0;
 	} else {
 		err = aw86927_stop(haptics);
+		if (err && haptics->stop_retries < 5) {
+			haptics->stop_retries++;
+			schedule_delayed_work(&haptics->stop_work, msecs_to_jiffies(50));
+		} else if (!err) {
+			haptics->stop_retries = 0;
+		}
 	}
 
 	if (err)
@@ -1128,6 +1137,23 @@ static int aw86927_probe(struct i2c_client *client)
 	return 0;
 }
 
+static int aw86927_suspend(struct device *dev)
+{
+	struct aw86927_data *haptics = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&haptics->stop_work);
+	cancel_work_sync(&haptics->play_work);
+	haptics->level = 0;
+	haptics->oneshot = false;
+	haptics->stop_retries = 0;
+
+	/* Stop any in-flight looped vibration before the parent I2C bus suspends */
+	aw86927_stop(haptics);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(aw86927_pm_ops, aw86927_suspend, NULL);
+
 static const struct of_device_id aw86927_of_id[] = {
 	{ .compatible = "awinic,aw86927" },
 	{ /* sentinel */ }
@@ -1139,6 +1165,7 @@ static struct i2c_driver aw86927_driver = {
 	.driver = {
 		.name = "aw86927-haptics",
 		.of_match_table = aw86927_of_id,
+		.pm = pm_sleep_ptr(&aw86927_pm_ops),
 	},
 	.probe = aw86927_probe,
 };
