@@ -8848,9 +8848,9 @@ static int ath12k_wmi_tlv_fw_stats_data_parse(struct ath12k_base *ab,
 					   "wmi stats vdev id %d snr %d\n",
 					   src->vdev_id, src->beacon_snr);
 			} else {
-				ath12k_warn(ab,
-					    "not found link sta with bssid %pM for vdev stat\n",
-					    arvif->bssid);
+				ath12k_dbg(ab, ATH12K_DBG_WMI,
+					   "no link sta with bssid %pM for vdev stat\n",
+					   arvif->bssid);
 			}
 			spin_unlock_bh(&ar->data_lock);
 		}
@@ -8948,10 +8948,17 @@ static int ath12k_wmi_tlv_rssi_chain_parse(struct ath12k_base *ab,
 		return -EPROTO;
 	}
 
+	/* One event covers every vdev. One without a peer to its bssid, such as
+	 * an AP beside a station, has no chain RSSI to keep; failing here would
+	 * drop the whole event and leave the request waiting for it.
+	 */
+	stats->stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
+
 	arvif = ath12k_mac_get_arvif(ar, vdev_id);
 	if (!arvif) {
-		ath12k_warn(ab, "not found vif for vdev id %d\n", vdev_id);
-		return -EPROTO;
+		ath12k_dbg(ab, ATH12K_DBG_WMI,
+			   "no vif for vdev id %d in rssi chain stats\n", vdev_id);
+		return 0;
 	}
 
 	ath12k_dbg(ab, ATH12K_DBG_WMI,
@@ -8961,10 +8968,10 @@ static int ath12k_wmi_tlv_rssi_chain_parse(struct ath12k_base *ab,
 	guard(spinlock_bh)(&ar->data_lock);
 	arsta = ath12k_link_sta_find_by_addr(ar, arvif->bssid);
 	if (!arsta) {
-		ath12k_warn(ab,
-			    "failed to find link sta with bssid %pM for rssi chain\n",
-			    arvif->bssid);
-		return -EPROTO;
+		ath12k_dbg(ab, ATH12K_DBG_WMI,
+			   "no link sta with bssid %pM for rssi chain\n",
+			   arvif->bssid);
+		return 0;
 	}
 
 	BUILD_BUG_ON(ARRAY_SIZE(arsta->chain_signal) >
@@ -8972,8 +8979,6 @@ static int ath12k_wmi_tlv_rssi_chain_parse(struct ath12k_base *ab,
 
 	for (j = 0; j < ARRAY_SIZE(arsta->chain_signal); j++)
 		arsta->chain_signal[j] = le32_to_cpu(stats_rssi->rssi_avg_beacon[j]);
-
-	stats->stats_id = WMI_REQUEST_RSSI_PER_CHAIN_STAT;
 
 	return 0;
 }
