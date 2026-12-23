@@ -39,6 +39,10 @@ struct msm_mdss {
 		unsigned long enabled_mask;
 		struct irq_domain *domain;
 	} irq_controller;
+	int irq;
+	/* Held while the interrupt handler uses the registers. */
+	raw_spinlock_t power_lock;
+	bool powered;
 	const struct qcom_ubwc_cfg_data *mdss_data;
 	u32 reg_bus_bw;
 	struct icc_path *mdp_path[2];
@@ -98,6 +102,14 @@ static void msm_mdss_irq(struct irq_desc *desc)
 
 	chained_irq_enter(chip, desc);
 
+	/*
+	 * An interrupt can arrive as the MDSS powers down. Its registers cannot
+	 * be read any more then: that is a synchronous external abort.
+	 */
+	raw_spin_lock(&msm_mdss->power_lock);
+	if (!msm_mdss->powered)
+		goto out;
+
 	interrupts = readl_relaxed(msm_mdss->mmio + REG_MDSS_HW_INTR_STATUS);
 
 	while (interrupts) {
@@ -115,6 +127,8 @@ static void msm_mdss_irq(struct irq_desc *desc)
 		interrupts &= ~(1 << hwirq);
 	}
 
+out:
+	raw_spin_unlock(&msm_mdss->power_lock);
 	chained_irq_exit(chip, desc);
 }
 
@@ -298,12 +312,25 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 
 	msm_mdss_setup_ubwc(msm_mdss);
 
+	raw_spin_lock_irq(&msm_mdss->power_lock);
+	msm_mdss->powered = true;
+	raw_spin_unlock_irq(&msm_mdss->power_lock);
+	enable_irq(msm_mdss->irq);
+
 	return ret;
 }
 
 static int msm_mdss_disable(struct msm_mdss *msm_mdss)
 {
 	int i;
+
+	/* disable_irq() does not wait for a chained handler; the lock does. */
+	if (msm_mdss->powered) {
+		disable_irq_nosync(msm_mdss->irq);
+		raw_spin_lock_irq(&msm_mdss->power_lock);
+		msm_mdss->powered = false;
+		raw_spin_unlock_irq(&msm_mdss->power_lock);
+	}
 
 	clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
 
@@ -397,6 +424,7 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	 * starts msm. The reset waits for msm to take the display over.
 	 */
 	bool late_reset = of_device_is_compatible(pdev->dev.of_node, "qcom,kaanapali-mdss");
+	unsigned long flags;
 	int ret;
 	int irq;
 
@@ -458,8 +486,19 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	if (ret)
 		return ERR_PTR(ret);
 
+	msm_mdss->irq = irq;
+	raw_spin_lock_init(&msm_mdss->power_lock);
+
+	/*
+	 * Off until the MDSS is powered. Masked at once, not lazily: a chained
+	 * handler does not check whether its interrupt is disabled.
+	 */
+	irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
+	local_irq_save(flags);
 	irq_set_chained_handler_and_data(irq, msm_mdss_irq,
 					 msm_mdss);
+	disable_irq_nosync(irq);
+	local_irq_restore(flags);
 
 	pm_runtime_enable(&pdev->dev);
 
