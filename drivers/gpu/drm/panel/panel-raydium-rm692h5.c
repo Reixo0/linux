@@ -78,13 +78,14 @@ MODULE_PARM_DESC(idle_exit_ms, "Wait after leaving idle mode before new pixels")
  * dimmer and slower than before, with a tear line where it scans out: stock
  * follows its nolp command with a timing switch, which sends the refresh
  * rate again. 0: exit idle mode only. 1: exit idle mode, then send the
- * refresh rate again. 2: power the panel down and initialize it again, as a
- * wake without the always-on picture does (about 0.25 s longer).
+ * refresh rate again (default). 2: power the panel down and initialize it
+ * again, as a wake without the always-on picture does (about 0.25 s longer,
+ * black until it is done).
  */
 enum { RM692H5_IDLE_EXIT_PLAIN, RM692H5_IDLE_EXIT_RATE, RM692H5_IDLE_EXIT_COLD };
-static uint idle_exit = RM692H5_IDLE_EXIT_COLD;
+static uint idle_exit = RM692H5_IDLE_EXIT_RATE;
 module_param(idle_exit, uint, 0644);
-MODULE_PARM_DESC(idle_exit, "Leaving idle mode on a wake: 0 exit only, 1 also resend the rate, 2 reinitialize (default)");
+MODULE_PARM_DESC(idle_exit, "Leaving idle mode on a wake: 0 exit only, 1 also resend the rate (default), 2 reinitialize");
 
 struct rm692h5_rate;
 
