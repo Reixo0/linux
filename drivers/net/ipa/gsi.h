@@ -249,6 +249,9 @@ void gsi_resume(struct gsi *gsi);
  * @channel_id:	Channel to suspend
  *
  * For IPA v4.0+, suspend is implemented by stopping the channel.
+ *
+ * Return:	0 if successful, -ETIMEDOUT if a transaction is still underway
+ *		(the channel is left running), or another negative error code
  */
 int gsi_channel_suspend(struct gsi *gsi, u32 channel_id);
 

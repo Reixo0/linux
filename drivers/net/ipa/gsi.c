@@ -91,6 +91,7 @@
 #define GSI_CMD_TIMEOUT			50	/* milliseconds */
 
 #define GSI_CHANNEL_STOP_RETRIES	10
+#define GSI_CHANNEL_QUIESCE_TIMEOUT	500	/* milliseconds */
 #define GSI_CHANNEL_MODEM_HALT_RETRIES	10
 #define GSI_CHANNEL_MODEM_FLOW_RETRIES	5	/* disable flow control only */
 
@@ -819,6 +820,44 @@ static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
 	}
 }
 
+/* Wait a limited time for transaction activity on a channel to complete.
+ *
+ * The modem decides when a TX transaction completes: it can hold a packet
+ * back for as long as it likes, for instance while it has no signal.
+ */
+static int gsi_channel_trans_quiesce_timeout(struct gsi_channel *channel)
+{
+	unsigned long timeout = msecs_to_jiffies(GSI_CHANNEL_QUIESCE_TIMEOUT);
+	struct gsi_trans *trans;
+	int ret = 0;
+
+	trans = gsi_channel_trans_last(channel);
+	if (!trans)
+		return 0;
+
+	if (!wait_for_completion_timeout(&trans->completion, timeout)) {
+		/* Look at the event ring once ourselves, in case the
+		 * transaction did complete and we missed the interrupt.
+		 */
+		local_bh_disable();
+		napi_schedule(&channel->napi);
+		local_bh_enable();
+
+		timeout = msecs_to_jiffies(GSI_CMD_TIMEOUT);
+		if (!wait_for_completion_timeout(&trans->completion, timeout))
+			ret = -ETIMEDOUT;
+
+		dev_warn_ratelimited(channel->gsi->dev,
+				     "channel %u %s after %u ms\n",
+				     gsi_channel_id(channel),
+				     ret ? "still busy" : "missed a completion",
+				     GSI_CHANNEL_QUIESCE_TIMEOUT);
+	}
+	gsi_trans_free(trans);
+
+	return ret;
+}
+
 /* Program a channel for use; there is no gsi_channel_deprogram() */
 static void gsi_channel_program(struct gsi_channel *channel, bool doorbell)
 {
@@ -978,8 +1017,16 @@ static int __gsi_channel_stop(struct gsi_channel *channel, bool suspend)
 	struct gsi *gsi = channel->gsi;
 	int ret;
 
-	/* Wait for any underway transactions to complete before stopping. */
-	gsi_channel_trans_quiesce(channel);
+	/* Wait for any underway transactions to complete before stopping.
+	 * A suspend must not wait forever; it can be tried again later.
+	 */
+	if (suspend) {
+		ret = gsi_channel_trans_quiesce_timeout(channel);
+		if (ret)
+			return ret;
+	} else {
+		gsi_channel_trans_quiesce(channel);
+	}
 
 	/* Prior to IPA v4.0 suspend/resume is not implemented by GSI */
 	if (suspend && gsi->version < IPA_VERSION_4_0)

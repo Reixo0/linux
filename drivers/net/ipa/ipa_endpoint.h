@@ -180,10 +180,10 @@ int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb);
 int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint);
 void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint);
 
-void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint);
+int ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint);
 void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint);
 
-void ipa_endpoint_suspend(struct ipa *ipa);
+int ipa_endpoint_suspend(struct ipa *ipa);
 void ipa_endpoint_resume(struct ipa *ipa);
 
 void ipa_endpoint_setup(struct ipa *ipa);

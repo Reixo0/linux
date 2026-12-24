@@ -243,18 +243,40 @@ static void ipa_modem_netdev_setup(struct net_device *netdev)
 /** ipa_modem_suspend() - suspend callback
  * @netdev:	Network device
  *
- * Suspend the modem's endpoints.
+ * Suspend the modem's endpoints.  TX goes first, because it is the one
+ * that can be busy, and then RX does not have to be interrupted.
+ *
+ * Return:	0 if successful, or a negative error code if an endpoint is
+ *		still busy, in which case both are left running
  */
-void ipa_modem_suspend(struct net_device *netdev)
+int ipa_modem_suspend(struct net_device *netdev)
 {
 	struct ipa_priv *priv;
+	int ret;
 
 	if (!(netdev->flags & IFF_UP))
-		return;
+		return 0;
 
 	priv = netdev_priv(netdev);
-	ipa_endpoint_suspend_one(priv->rx);
-	ipa_endpoint_suspend_one(priv->tx);
+	ret = ipa_endpoint_suspend_one(priv->tx);
+	if (ret)
+		goto err_wake_queue;
+
+	ret = ipa_endpoint_suspend_one(priv->rx);
+	if (ret)
+		goto err_tx_resume;
+
+	return 0;
+
+err_tx_resume:
+	ipa_endpoint_resume_one(priv->tx);
+err_wake_queue:
+	/* A transmit attempted meanwhile stopped the queue, and no resume
+	 * is going to follow that would restart it.
+	 */
+	(void)queue_pm_work(&priv->work);
+
+	return ret;
 }
 
 /**

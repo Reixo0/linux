@@ -1861,14 +1861,15 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
 			ret, endpoint_id);
 }
 
-void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
+/* Returns an error only if the endpoint is still busy, and still running */
+int ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 {
 	struct device *dev = endpoint->ipa->dev;
 	struct gsi *gsi = &endpoint->ipa->gsi;
 	int ret;
 
 	if (!test_bit(endpoint->endpoint_id, endpoint->ipa->enabled))
-		return;
+		return 0;
 
 	if (!endpoint->toward_ipa) {
 		ipa_endpoint_replenish_disable(endpoint);
@@ -1876,9 +1877,18 @@ void ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 	}
 
 	ret = gsi_channel_suspend(gsi, endpoint->channel_id);
+	if (ret == -ETIMEDOUT) {
+		if (!endpoint->toward_ipa) {
+			(void)ipa_endpoint_program_suspend(endpoint, false);
+			ipa_endpoint_replenish_enable(endpoint);
+		}
+		return ret;
+	}
 	if (ret)
 		dev_err(dev, "error %d suspending channel %u\n", ret,
 			endpoint->channel_id);
+
+	return 0;
 }
 
 void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
@@ -1901,16 +1911,37 @@ void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
 		ipa_endpoint_replenish_enable(endpoint);
 }
 
-void ipa_endpoint_suspend(struct ipa *ipa)
+/* If an endpoint is still busy, all of them are left running */
+int ipa_endpoint_suspend(struct ipa *ipa)
 {
+	int ret;
+
 	if (!ipa->setup_complete)
-		return;
+		return 0;
 
+	if (ipa->modem_netdev) {
+		ret = ipa_modem_suspend(ipa->modem_netdev);
+		if (ret)
+			return ret;
+	}
+
+	ret = ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
+	if (ret)
+		goto err_modem_resume;
+
+	ret = ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
+	if (ret)
+		goto err_lan_resume;
+
+	return 0;
+
+err_lan_resume:
+	ipa_endpoint_resume_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
+err_modem_resume:
 	if (ipa->modem_netdev)
-		ipa_modem_suspend(ipa->modem_netdev);
+		ipa_modem_resume(ipa->modem_netdev);
 
-	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]);
-	ipa_endpoint_suspend_one(ipa->name_map[IPA_ENDPOINT_AP_COMMAND_TX]);
+	return ret;
 }
 
 void ipa_endpoint_resume(struct ipa *ipa)
