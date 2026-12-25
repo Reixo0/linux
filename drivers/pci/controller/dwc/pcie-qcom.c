@@ -1890,9 +1890,10 @@ static int qcom_pcie_cesta_resume(struct qcom_pcie *pcie)
 	struct qcom_pcie_resources_2_7_0 *res = &pcie->res.v2_7_0;
 	struct qcom_pcie_cesta *c = &pcie->cesta;
 	struct device *dev = pcie->pci->dev;
+	struct generic_pm_domain *genpd;
 	struct qcom_pcie_port *port;
-	bool voted = false;
-	int ret;
+	int ret, clk_ret;
+	bool caught;
 	u32 val;
 
 	pcie->drv_active = false;
@@ -1902,73 +1903,57 @@ static int qcom_pcie_cesta_resume(struct qcom_pcie *pcie)
 	icc_enable(pcie->icc_cpu);
 	icc_enable(pcie->icc_mem);
 
-	/* genpd has the core GDSC back; take the clocks back before PARF. */
-	ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
-	if (ret) {
-		dev_err(dev, "CESTA: cannot enable clocks: %d\n", ret);
-		return ret;
-	}
-
 	/*
-	 * If the host resumed while the CESTA SM was still ramping down to
-	 * settled sleep (pc 0x18) — e.g. at pc 0x08 or pc 0x0e after an
-	 * endpoint wake or brief sleep — genpd_resume_noirq just re-enabled
-	 * gcc_pcie_0_gdsc and stalled the ramp-down / CRM VCD sequencer.
-	 * Release clocks and GDSC so the SM reaches pc 0x18 and VCD0 settles.
+	 * Vote D0 before Linux takes the PCIe clocks and the core GDSC back, as
+	 * Android does: there Linux never holds them, the sequencer switches
+	 * them itself. genpd_resume_noirq has just enabled the GDSC, so let go
+	 * of it again first. With it on, the sequencer powers up a GDSC that is
+	 * on already, and once in a few hundred wakes it never serves the D0
+	 * switch; the SM restart that then gets it served loses the Wi-Fi
+	 * firmware, and restarting a chip in that state ends in a SoC reset.
+	 * That happens from settled sleep (pc 0x18) as well as when the resume
+	 * catches the SM on its way down (pc 0x08 or 0x0e, after an endpoint
+	 * wake or a brief sleep), where the GDSC also stalls the ramp-down.
 	 *
-	 * Then vote D0 before taking them back, as Android does: there Linux
-	 * never holds the core GDSC or the PCIe clock tree, the sequencer
-	 * switches them itself. Taking Linux's GDSC vote back first left the
-	 * sequencer powering up a GDSC that was already on, and now and then
-	 * (2 in 27 catches) it never served the D0 switch; the SM restart that
-	 * then got it served lost the Wi-Fi firmware. Only CRM registers are
-	 * touched until the clocks are back: PARF/DBI fault without them.
+	 * Only SM and CRM registers are touched until the clocks are back:
+	 * PARF/DBI fault without them.
 	 */
+	genpd = dev->pm_domain ? pd_to_genpd(dev->pm_domain) : NULL;
 	val = readl(c->sm + 0x1088) & 0xff;
-	if (val != 0x18) {
-		struct generic_pm_domain *genpd = dev->pm_domain ?
-			pd_to_genpd(dev->pm_domain) : NULL;
-		int clk_ret;
-
+	caught = val != 0x18;
+	if (caught)
 		dev_warn(dev, "CESTA: resume caught SM at pc 0x%02x, settling before D0\n",
 			 val);
-		clk_bulk_disable_unprepare(res->num_clks, res->clks);
-		if (genpd && genpd->power_off)
-			genpd->power_off(genpd);
-		if (readl_poll_timeout_atomic(c->sm + 0x1088, val,
-					      (val & 0xff) == 0x18, 100, 30000))
-			dev_warn(dev, "CESTA: SM did not reach pc 0x18 before resume (now %#x)\n",
-				 val);
-		crm_hw_drv_wait_settled(c->crm, c->drv, 30000);
+	if (genpd && genpd->power_off)
+		genpd->power_off(genpd);
+	if (readl_poll_timeout_atomic(c->sm + 0x1088, val,
+				      (val & 0xff) == 0x18, 100, 30000))
+		dev_warn(dev, "CESTA: SM did not reach pc 0x18 before resume (now %#x)\n",
+			 val);
+	crm_hw_drv_wait_settled(c->crm, c->drv, 30000);
 
-		ret = qcom_pcie_cesta_vote(pcie, QCOM_PCIE_CESTA_D0);
-		voted = true;
+	ret = qcom_pcie_cesta_vote(pcie, QCOM_PCIE_CESTA_D0);
 
-		if (genpd && genpd->power_on)
-			genpd->power_on(genpd);
-		clk_ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
-		if (clk_ret) {
-			dev_err(dev, "CESTA: cannot re-enable clocks after settle: %d\n",
-				clk_ret);
-			return clk_ret;
-		}
-		if (!ret)
-			dev_info(dev, "CESTA: D0 served before Linux took the GDSC back\n");
+	if (genpd && genpd->power_on)
+		genpd->power_on(genpd);
+	clk_ret = clk_bulk_prepare_enable(res->num_clks, res->clks);
+	if (clk_ret) {
+		dev_err(dev, "CESTA: cannot enable clocks: %d\n", clk_ret);
+		return clk_ret;
 	}
+	if (caught && !ret)
+		dev_info(dev, "CESTA: D0 served before Linux took the GDSC back\n");
 
 	/* Debug, while CESTA is new: where the SM is when the system resumes. */
 	qcom_pcie_cesta_dump(pcie, "resume entry");
 
-	/*
-	 * Match Android's msm_pcie_drv_resume order: vote D0 (PERF_OL + BW_PT)
-	 * while pipe_clk / PHY DRV exit are still off so the CESTA sequencer
-	 * owns the clock mux until D0 completes; only then exit PHY DRV.
-	 */
-	if (!voted)
-		ret = qcom_pcie_cesta_vote(pcie, QCOM_PCIE_CESTA_D0);
 	if (ret == -ETIMEDOUT)
 		ret = qcom_pcie_cesta_unstick_d0(pcie);
 
+	/*
+	 * Android's msm_pcie_drv_resume order: the PHY leaves DRV only now, as
+	 * the sequencer owns the clock mux until D0 completes.
+	 */
 	list_for_each_entry(port, &pcie->ports, list) {
 		int phy_ret = phy_notify_state(port->phy, exit);
 
