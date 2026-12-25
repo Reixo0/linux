@@ -2098,7 +2098,15 @@ static int qcom_geni_serial_suspend(struct device *dev)
 		geni_icc_set_bw(&port->se);
 	}
 
+	/*
+	 * Once uart_suspend_port() has marked the port suspended, the handler
+	 * leaves the level interrupt pending, and a transfer that ends before
+	 * the port is shut down makes it fire until the core disables it for
+	 * good. Keep it off meanwhile; what is pending is handled on resume.
+	 */
+	disable_irq(uport->irq);
 	ret = uart_suspend_port(private_data->drv, uport);
+	enable_irq(uport->irq);
 	if (ret)
 		return ret;
 
