@@ -1670,7 +1670,7 @@
 	trigger@13 {
 		compatible = "awinic,aw96205";
 		reg = <0x13>;
-		interrupts-extended = <&tlmm 200 IRQ_TYPE_EDGE_FALLING>;
+		interrupts-extended = <&tlmm 200 IRQ_TYPE_LEVEL_LOW>;
 		vcc-supply = <&vreg_l9b_2p9>;
 		firmware-name = "qcom/kaanapali/nubia/nx809j/aw9620x_reg_0.bin";
 		label = "Left shoulder trigger";
@@ -1687,7 +1687,7 @@
 	trigger@12 {
 		compatible = "awinic,aw96205";
 		reg = <0x12>;
-		interrupts-extended = <&tlmm 201 IRQ_TYPE_EDGE_FALLING>;
+		interrupts-extended = <&tlmm 201 IRQ_TYPE_LEVEL_LOW>;
 		vcc-supply = <&vreg_l9b_2p9>;
 		firmware-name = "qcom/kaanapali/nubia/nx809j/aw9620x_reg_1.bin";
 		label = "Right shoulder trigger";

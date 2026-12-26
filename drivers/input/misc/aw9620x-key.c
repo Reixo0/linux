@@ -248,8 +248,14 @@ static int aw9620x_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, ret, "registering input\n");
 
+	/*
+	 * The chip holds its line low until IRQSRC is read. By level, not by
+	 * edge: an edge missed while asleep would leave it low, and silent, for
+	 * good.
+	 */
 	ret = devm_request_threaded_irq(dev, client->irq, NULL, aw9620x_irq,
-					IRQF_ONESHOT, dev_name(dev), aw);
+					IRQF_TRIGGER_LOW | IRQF_ONESHOT,
+					dev_name(dev), aw);
 	if (ret)
 		return dev_err_probe(dev, ret, "requesting IRQ\n");
 
