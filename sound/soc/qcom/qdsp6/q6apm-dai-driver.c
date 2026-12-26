@@ -637,8 +637,10 @@ static int q6apm_dai_ioctl(struct snd_soc_component *component,
 	int ret;
 
 	ret = snd_pcm_lib_ioctl(substream, cmd, arg);
+	/* A voice backend has no private data: the DSP moves its audio. */
 	if (ret < 0 || cmd != SNDRV_PCM_IOCTL1_RESET ||
 	    substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
+	    q6apm_dai_voice(substream) ||
 	    q6apm_is_graph_in_push_pull_mode(prtd->graph))
 		return ret;
 
