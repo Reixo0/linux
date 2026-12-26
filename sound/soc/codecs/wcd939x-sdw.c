@@ -136,6 +136,10 @@ int wcd939x_sdw_hw_params(struct wcd939x_sdw_priv *wcd,
 	unsigned long ch_mask;
 	int i, j;
 
+	/* The machine driver allocates the stream when the link starts. */
+	if (!wcd->sruntime)
+		return -EINVAL;
+
 	wcd->sconfig.ch_count = 1;
 	wcd->active_ports = 0;
 	for (i = 0; i < WCD939X_MAX_SWR_PORTS; i++) {

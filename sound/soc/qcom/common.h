@@ -6,6 +6,7 @@
 
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <sound/soc.h>
+#include "qdsp6/q6apm-voice-backend.h"
 
 #define LPASS_MAX_PORT			(AIF_TDM_TX_12 + 1)
 
@@ -35,11 +36,13 @@ int qcom_snd_chmap_to_q6(unsigned int pos);
 
 /*
  * DSP Bypass links (lpass-cpu) are neither DPCM frontends nor backends,
- * their cpu dai ids overlap with the DSP dai ids.
+ * their cpu dai ids overlap with the DSP dai ids. The private links of a
+ * modem call are neither too, but they are copies of DSP backends.
  */
 static inline bool qcom_snd_is_dsp_bypass_link(struct snd_soc_pcm_runtime *rtd)
 {
-	return !rtd->dai_link->no_pcm && !rtd->dai_link->dynamic;
+	return !rtd->dai_link->no_pcm && !rtd->dai_link->dynamic &&
+	       !q6apm_voice_backend_link(rtd);
 }
 
 
