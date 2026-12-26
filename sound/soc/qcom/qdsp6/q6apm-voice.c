@@ -75,6 +75,7 @@ struct q6apm_voice {
 	bool call_active;
 	bool ucm_requested;
 	bool ucm_pinned;
+	unsigned int ucm_retries;
 };
 
 /* Preserve the full firmware payload; only extract ownership for safe CLOSE. */
@@ -736,6 +737,23 @@ out:
 	return ret ? ret : cleanup;
 }
 
+/* A call that waits for the card is silent: say once what keeps it busy. */
+static void q6apm_voice_report_busy(struct q6apm_voice *voice)
+{
+	struct snd_soc_component *component = voice->component;
+	struct snd_soc_pcm_runtime *rtd;
+	int stream;
+
+	guard(mutex)(&component->card->pcm_mutex);
+	dev_warn(component->dev, "voice call still waits for the card: %u active, pinned %d\n",
+		 snd_soc_component_active(component), READ_ONCE(voice->pinned));
+	for_each_card_rtds(component->card, rtd)
+		for_each_pcm_streams(stream)
+			if (rtd->dai_link && snd_soc_rtd_to_cpu(rtd, 0)->stream[stream].active)
+				dev_warn(component->dev, "  %s %s is open\n", rtd->dai_link->name,
+					 stream ? "capture" : "playback");
+}
+
 static void q6apm_voice_ucm_work(struct work_struct *work)
 {
 	struct q6apm_voice *voice = container_of(to_delayed_work(work),
@@ -761,6 +779,8 @@ static void q6apm_voice_ucm_work(struct work_struct *work)
 		return;
 	}
 retry:
+	if (++voice->ucm_retries == 10)
+		q6apm_voice_report_busy(voice);
 	if (READ_ONCE(voice->ucm_requested))
 		queue_delayed_work(system_long_wq, &voice->ucm_work, msecs_to_jiffies(100));
 }
@@ -781,6 +801,7 @@ static int q6apm_voice_ucm_put(struct q6apm_voice *voice, bool requested)
 		if (!try_module_get(THIS_MODULE))
 			return -ENODEV;
 		voice->ucm_pinned = true;
+		voice->ucm_retries = 0;
 		WRITE_ONCE(voice->ucm_requested, true);
 		/* UCM card probing may briefly enable devices. Debounce START. */
 		queue_delayed_work(system_long_wq, &voice->ucm_work, msecs_to_jiffies(2000));
